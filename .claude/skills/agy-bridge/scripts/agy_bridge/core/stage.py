@@ -378,7 +378,7 @@ def _prepare_pinned(root, root_fd, repo, files, globs, task, max_file_bytes,
     _check_task(task, refusals)
     ordered = _select(root_fd, roots, files, globs, extra_deny, deadline, prepared, refusals)
     _read_selected(root_fd, ordered, max_file_bytes, max_bytes, extra_deny, deadline, allowed, include_modes,
-                   prepared, refusals)
+                   prepared, refusals, root)
     if refusals:
         prepared.not_sent.extend(r for r in refusals if r.where in prepared.requested)
         raise Refused(refusals)
@@ -455,8 +455,12 @@ def _add(rel: str, prepared: Prepared, refusals: List[Refusal], ordered: List[st
 
 
 def _read_selected(root_fd, ordered, max_file_bytes, max_bytes, extra_deny, deadline, allowed, include_modes,
-                   prepared: Prepared, refusals: List[Refusal]) -> None:
+                   prepared: Prepared, refusals: List[Refusal], owner_repo=None) -> None:
     """Step 3: read each selected file once, then check and scan that buffer."""
+    from . import r5_allow
+    from .scan import exact_matches
+    owner_keys = r5_allow.keys(r5_allow.load())
+    owner_repo = r5_allow.repository(owner_repo) if owner_repo else None
     total = 0
     for rel in ordered:
         _check_deadline(deadline)
@@ -483,6 +487,19 @@ def _read_selected(root_fd, ordered, max_file_bytes, max_bytes, extra_deny, dead
             refusals.append(Refusal("R6", "total input is over the size limit", rel))
             break
         bad = _check_text(rel, data, allowed)
+        if bad and bad[0].rule == "R5" and owner_keys:
+            remaining = []
+            accepted = 0
+            for rule, match in exact_matches(data, allowed):
+                if r5_allow.key(owner_repo, rel, rule, match.group()) in owner_keys:
+                    accepted += 1
+                else:
+                    remaining.append(match.start())
+            if accepted:
+                import warnings
+                warnings.warn("R5: %d match(es) allowed by the owner list" % accepted, UserWarning)
+                bad = ([Refusal("R5", "key-shaped string; %d other match(es) allowed by the owner list" % accepted,
+                                rel, len(remaining), data[:min(remaining)].count(b"\n") + 1)] if remaining else [])
         refusals.extend(bad)
         if not bad:
             prepared.entries.append(Entry(rel, data, hashlib.sha256(data).hexdigest(), bool(mode & stat.S_IXUSR)))
