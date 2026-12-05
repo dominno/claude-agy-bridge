@@ -103,10 +103,52 @@ def _chain(path: str) -> List[str]:
     return out
 
 
-def _has_git_directory(root: str) -> bool:
-    """A real .git directory, or a 'gitdir:' file naming a real directory inside the repo.
+def _unlinked_path(path: str) -> bool:
+    """Reject symlinks before normalising '..' or resolving the metadata path."""
+    return not any(os.path.islink(part) for part in _chain(path))
 
-    A symlink, or a file pointing anywhere else, does not count.
+
+def _git_path_file(path: str) -> str:
+    """Read a bounded regular metadata file; never follow its final symlink."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size >= 4096:
+            return ""
+        return os.read(fd, 4096).decode("utf-8").strip()
+    finally:
+        os.close(fd)
+
+
+def _linked_worktree(target: str, marker: str) -> bool:
+    try:
+        if not _unlinked_path(target) or not os.path.isdir(target):
+            return False
+        target = os.path.abspath(target)
+        registry = os.path.dirname(target)
+        common = os.path.dirname(registry)
+        if os.path.basename(registry) != "worktrees":
+            return False
+        common_text = _git_path_file(os.path.join(target, "commondir"))
+        backlink = _git_path_file(os.path.join(target, "gitdir"))
+        if not common_text or not backlink:
+            return False
+        common_path = os.path.join(target, common_text)
+        back_path = os.path.join(target, backlink)
+        return (_unlinked_path(common_path) and _unlinked_path(back_path)
+                and os.path.abspath(common_path) == common
+                and os.path.abspath(back_path) == marker
+                and os.path.isfile(os.path.join(common, "HEAD"))
+                and os.path.isdir(os.path.join(common, "objects")))
+    except (OSError, UnicodeError, ValueError):
+        return False
+
+
+def _has_git_directory(root: str) -> bool:
+    """A real .git directory, an internal gitdir marker, or a linked worktree.
+
+    External targets count only with linked-worktree metadata and an exact back-link.
+    Symlinked external metadata paths do not count.
     """
     path = os.path.join(root, ".git")
     try:
@@ -126,7 +168,9 @@ def _has_git_directory(root: str) -> bool:
     if not match:
         return False
     target = os.path.realpath(os.path.join(root, match.group(1)))
-    return os.path.isdir(target) and target.startswith(os.path.realpath(root).rstrip(os.sep) + os.sep)
+    if os.path.isdir(target) and target.startswith(os.path.realpath(root).rstrip(os.sep) + os.sep):
+        return True
+    return _linked_worktree(os.path.join(root, match.group(1)), path)
 
 
 def _below_home(chain: List[str], homes: Sequence[str]) -> bool:
@@ -142,7 +186,7 @@ def _below_home(chain: List[str], homes: Sequence[str]) -> bool:
 
 
 def check_root(root: str, allow_non_git: bool = False) -> None:
-    """R1/R6 for the --repo folder itself. No git program is run; '.git' is only a path marker. Raises Refused before anything is read.
+    """R1/R6 for the --repo folder itself. No git program is run; only root paths and bounded Git marker metadata are read.
 
     Folders are compared by device and inode, never as strings, and the path is reduced to its
     on-disk case before the denylist looks at it.
