@@ -514,3 +514,68 @@ def test_jobs_show_and_list_warn_about_changed_check_inputs(reviewed_job, capsys
     assert expected in err
     _, warnings = jobs.list_jobs()
     assert any(expected in warning and job.name in warning for warning in warnings)
+
+
+@pytest.mark.parametrize('linked', [False, True])
+@pytest.mark.parametrize('unlisted', [False, True])
+def test_owner_r5_dry_run_and_detached_worker(tmp_path, monkeypatch, capsys, linked, unlisted):
+    """Use a real detached CLI worker and fake AGY; stub only the OS sandbox boundary."""
+    import sys
+    from pathlib import Path
+    from agy_bridge.cli import main
+    from agy_bridge.adapters import launcher
+    from test_implement import project  # fixture factory also supplies the executable fake AGY
+
+    repo, src, profile, jobs = project.__wrapped__(tmp_path, monkeypatch)
+    subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+    subprocess.run(['git', '-C', str(repo), 'add', '.'], check=True)
+    subprocess.run(['git', '-C', str(repo), '-c', 'user.name=Test', '-c',
+                    'user.email=test@example.invalid', 'commit', '-qm', 'base'], check=True)
+    owner_repo = repo
+    if linked:
+        repo = tmp_path / 'linked'
+        subprocess.run(['git', '-C', str(owner_repo), 'worktree', 'add', '-qb', 'linked', str(repo)], check=True)
+        src = repo / 'src/app.py'
+    src.write_text('CANARY_SECRET\n' + ('OTHER_SECRET\n' if unlisted else ''))
+    owner = tmp_path / 'allow.json'
+    owner.write_text(json.dumps([dict(repo=str(owner_repo.resolve()), path='src/app.py',
+        rule='credential-variable', sha256=hashlib.sha256(b'CANARY_SECRET').hexdigest(),
+        reason='fixture', added='2026-12-05', by='owner')]))
+    owner.chmod(0o600)
+    monkeypatch.setenv('AGY_BRIDGE_R5_ALLOW', str(owner))
+    children = []
+
+    def launch(arguments, **kwargs):
+        bootstrap = '''import sys
+sys.path.insert(0, sys.argv.pop(1))
+from agy_bridge.adapters import agy, edit_sandbox
+from agy_bridge.cli import main
+# Resolve the fake executable once, before the worker calls find_agy.
+exe = sys.argv.pop(1)
+agy.find_agy = lambda *_: exe
+edit_sandbox.preflight = lambda **kw: '1.5.16'
+edit_sandbox.agent_command = lambda argv, **kw: argv
+sys.exit(main(sys.argv[1:]))
+'''
+        child = subprocess.Popen([sys.executable, '-I', '-B', '-c', bootstrap,
+            str(Path(implement.__file__).resolve().parents[2]), str(tmp_path / 'agy'), *arguments],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True, **kwargs)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(launcher, 'start_worker', launch)
+    argv = ['implement', '-C', str(repo), '--profile', str(profile), '-f', 'src/app.py']
+    expected = config.EXIT_REFUSED if unlisted else 0
+    assert main([*argv, '--dry-run', '--', 'fix the value']) == expected
+    assert main([*argv, '--', 'fix the value']) == expected
+    if unlisted:
+        assert children == [] and not jobs.exists()
+        return
+    child, = children
+    _, err = child.communicate(timeout=20)
+    assert child.returncode == 0, err.decode()
+    job, = (jobs / 'implement').iterdir()
+    status = jobstore.status(job)
+    assert status['phase'] == 'ready' and status['attempt'] == 1
+    assert status['patch_sha256']
+    assert src.read_text() == 'CANARY_SECRET\n'

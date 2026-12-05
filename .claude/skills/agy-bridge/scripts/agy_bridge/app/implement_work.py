@@ -334,7 +334,8 @@ def _work(job):
     try:
         if should_cancel():
             return _finish(job, state, 'canceled', 130)
-        work = workspace_port.use().load(job, state['manifest'], state['base_commit'], state['extra_deny'])
+        work = workspace_port.use().load(job, state['manifest'], state['base_commit'], state['extra_deny'],
+                                         owner_repo=state['repository'])
         original = workspace_port.use().export_diff(work)
         _validate_scope(state, (path for _, path in original.paths))
         agent = _prepare_agent(run, work)

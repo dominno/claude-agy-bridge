@@ -90,3 +90,31 @@ def test_add_requires_confirmation(h):
     result = h.raw('r5-allow', 'add', '-C', str(h.repo), '--file', 'src/a.py', '--reason', 'fixture')
     assert result.returncode == 1  # noninteractive stdin ends without authorization
     assert not (h.home / '.agy-bridge/r5-allow.json').exists()
+
+
+@pytest.mark.parametrize('change', ['value', 'path', 'revoked'])
+def test_implementation_copy_rechecks_exact_owner_authorization(tmp_path, monkeypatch, change):
+    from agy_bridge.adapters import workspace
+    repo = tmp_path / 'repo'
+    (repo / '.git').mkdir(parents=True)
+    (repo / 'fixture.py').write_text('CANARY_SECRET\n')
+    owner = tmp_path / 'allow.json'
+    owner.write_text(json.dumps([dict(repo=str(repo), path='fixture.py', rule='credential-variable',
+        sha256=hashlib.sha256(b'CANARY_SECRET').hexdigest(), reason='fixture', added='2026-12-05', by='owner')]))
+    owner.chmod(0o600)
+    monkeypatch.setenv('AGY_BRIDGE_R5_ALLOW', str(owner))
+    snapshot = workspace.prepare(str(repo), ['fixture.py'], [], 'review fixture')
+    job = tmp_path / 'job'
+    job.mkdir()
+    work = workspace.materialize(snapshot, job)
+    workspace.validate_candidate(work)
+    if change == 'value':
+        (work.tree / 'fixture.py').write_text('CANARY_SECRET\nOTHER_SECRET\n')
+    elif change == 'path':
+        (work.tree / 'fixture.py').rename(work.tree / 'other.py')
+    else:
+        owner.write_text('[]')
+    with pytest.raises(workspace.Error, match='key-shaped'):
+        workspace.validate_candidate(work)
+    with pytest.raises(workspace.Error, match='key-shaped'):
+        workspace.export_diff(work)

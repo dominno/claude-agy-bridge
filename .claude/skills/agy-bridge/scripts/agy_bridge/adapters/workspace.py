@@ -9,7 +9,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..core import config, denylist, stage
+from ..core import config, denylist, r5_allow, stage
 from ..core.scan import scan_bytes
 from ..port import process, safety
 
@@ -65,6 +65,7 @@ class Workspace:
     manifest: tuple
     base_commit: str | None
     extra_deny: tuple
+    owner_repo: str | None = None
 
 
 @dataclass(frozen=True)
@@ -187,20 +188,21 @@ def _write_tree(base, files, readonly=False):
                 os.fchmod(handle.fileno(), mode)
 
 
-def load(job_dir, manifest, base_commit=None, extra_deny=()):
+def load(job_dir, manifest, base_commit=None, extra_deny=(), owner_repo=None):
     base = Path(os.path.abspath(job_dir))
     return Workspace(base / 'baseline', base / 'tree', tuple(manifest), base_commit,
-                     tuple(dict.fromkeys((*EDIT_DENY, *extra_deny))))
+                     tuple(dict.fromkeys((*EDIT_DENY, *extra_deny))), owner_repo)
 
 
 def materialize(snapshot, job_dir):
-    workspace = load(job_dir, snapshot.manifest, snapshot.base_commit, snapshot.extra_deny)
+    workspace = load(job_dir, snapshot.manifest, snapshot.base_commit, snapshot.extra_deny, snapshot.root)
     _write_tree(workspace.baseline, snapshot._files, readonly=True)
     _write_tree(workspace.tree, snapshot._files)
     return workspace
 
 
-def _capture_tree(base, extra):
+def _capture_tree(base, extra, owner_repo=None):
+    owner_keys = r5_allow.keys(r5_allow.load()) if owner_repo else set()
     files = {}
     total = count = 0
 
@@ -224,7 +226,7 @@ def _capture_tree(base, extra):
                         os.close(child)
                     continue
                 value = read_workspace_file(parent, entry.name, rel)
-                refusal = stage._check_text(rel, value.data)
+                refusal = stage.check_owner_text(rel, value.data, owner_repo, owner_keys=owner_keys)
                 if refusal:
                     raise Error(stage.describe(refusal[0]))
                 total += len(value.data)
@@ -242,13 +244,13 @@ def _capture_tree(base, extra):
 
 def validate_candidate(workspace):
     """Check paths and bytes before AGY opens a previous run's workspace."""
-    _capture_tree(workspace.tree, workspace.extra_deny)
+    _capture_tree(workspace.tree, workspace.extra_deny, workspace.owner_repo)
 
 
 def copy_candidate(workspace, dest, changes=None):
     """Write independent editable copies for checks, optionally from the exact exported bytes."""
     dest = Path(os.path.abspath(dest))
-    files = changes._files if changes is not None else _capture_tree(workspace.tree, workspace.extra_deny)
+    files = changes._files if changes is not None else _capture_tree(workspace.tree, workspace.extra_deny, workspace.owner_repo)
     _write_tree(dest, files)
     return dest
 
@@ -298,11 +300,11 @@ def change_inventory(before, after):
 
 
 def export_diff(workspace):
-    baseline = _capture_tree(workspace.baseline, workspace.extra_deny)
+    baseline = _capture_tree(workspace.baseline, workspace.extra_deny, workspace.owner_repo)
     manifest = tuple(value.manifest(name) for name, value in sorted(baseline.items()))
     if manifest != workspace.manifest:
         raise Error('workspace baseline no longer matches the approved snapshot')
-    candidate = _capture_tree(workspace.tree, workspace.extra_deny)
+    candidate = _capture_tree(workspace.tree, workspace.extra_deny, workspace.owner_repo)
     paths = tuple((kind, rel) for rel, kind in change_inventory(baseline, candidate).items())
     check_new_text(baseline, candidate, paths, Error)
     if not paths:
