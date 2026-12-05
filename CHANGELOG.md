@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Accept genuine linked Git worktrees for `implement`, `delegate` and `jobs -C`. External
+  `gitdir:` targets require common-directory metadata and an exact checkout back-link; forged
+  pointers and symlinked external metadata remain refused. Regression tests cover staging,
+  worktree-specific HEAD, patch export and applying only to the selected worktree.
+
 ## 0.4.0 (2026-11-28)
 
 Findings from a real adoption on macOS. This release also contains every change listed under "Earlier unreleased

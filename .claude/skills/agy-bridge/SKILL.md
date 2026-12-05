@@ -38,6 +38,11 @@ permission prompt is the hard stop. The limits (the `--repo` folder checks, the 
 the content scan) are enforced inside the script.
 
 Rules for every action:
+- R6 accepts normal repositories, in-repository `gitdir:` markers, and genuine linked Git worktrees.
+  External metadata must be a non-symlinked `worktrees/<name>` directory in its recorded common Git
+  directory, with regular `commondir` and `gitdir` files and an exact back-link to this checkout’s `.git`.
+  Forged pointers and symlinked external metadata remain refused. `-C` selects the worktree for
+  staging and its base commit; `implement-apply` writes into that selected worktree.
 - Never include `.env` files, keys, tokens, `~/.codex`, `~/.claude` or `artifacts/`; the script refuses them anyway,
   but do not ask.
 - Exit code 4 means a rule refused the input: read the message, fix the input, do not look for a way around it.

@@ -5,6 +5,7 @@ import pytest
 
 from agy_bridge.adapters import workspace
 from agy_bridge.core import stage, text
+from test_implement import project  # shared fake AGY and sandbox fixture
 
 
 def git(root, *args, data=b''):
@@ -295,3 +296,31 @@ def test_clean_answer_strips_soft_hyphen_and_counts_it():
     from agy_bridge.app import report
     out = report.clean_answer('pass\u00adword\u2028next'.encode())
     assert out == 'password\nnext\n' + report.INVISIBLE_NOTE % 1
+
+
+def test_linked_worktree_implement_patch_apply(project, capsys):
+    from agy_bridge.cli import main
+    from agy_bridge.adapters import jobstore
+    repo, source, profile, jobs = project
+    git(repo, 'init', '--quiet', '--template=')
+    git(repo, 'add', '.')
+    git(repo, '-c', 'user.name=Test', '-c', 'user.email=t@example.org', 'commit', '-qm', 'baseline')
+    linked = repo.parent / 'linked'
+    git(repo, 'worktree', 'add', '-qb', 'linked', str(linked))
+    # Distinct HEAD and dirty input prove staging and base commit use the selected worktree.
+    git(linked, '-c', 'user.name=Test', '-c', 'user.email=t@example.org', 'commit', '--allow-empty', '-qm', 'linked')
+    target = linked / 'src/app.py'
+    target.write_text('result = 9\n')
+    assert main(['implement', '-C', str(linked), '--profile', str(profile), '--file', 'src/app.py',
+                 '--foreground', '--', 'fix the value']) == 0
+    capsys.readouterr()
+    job, = (jobs / 'implement').iterdir()
+    status = jobstore.load(job)
+    assert status['base_commit'] == git(linked, 'rev-parse', 'HEAD').decode().strip()
+    assert target.read_text() == 'result = 9\n'
+    assert main(['implement-patch', job.name]) == 0
+    assert '-result = 9\n+result = 1\n' in capsys.readouterr().out
+    assert main(['implement-apply', job.name, '--sha256', status['patch_sha256']]) == 0
+    assert target.read_text() == 'result = 1\n'
+    assert source.read_text() == 'result = 0\n'
+    assert not (repo / '.agy-bridge').exists()

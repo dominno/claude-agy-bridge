@@ -183,3 +183,17 @@ def test_verdict_fixes_on_a_pending_job_is_recorded_with_a_warning(h):
     assert r.returncode == 0, r.stderr
     assert 'warning: job "waiting2" is still pending' in r.stderr
     assert json.loads((h.repo / '.agy-bridge/verdicts.jsonl').read_text())['verdict'] == 'fixes'
+
+
+def test_linked_worktree_accepts_jobs_and_delegate(h):
+    import subprocess
+    (h.repo / '.git').rmdir()
+    for args in [('init', '-q'), ('add', '.'),
+                 ('-c', 'user.name=Test', '-c', 'user.email=t@example.org', 'commit', '-qm', 'initial')]:
+        subprocess.run(['git', '-C', str(h.repo), *args], check=True, capture_output=True)
+    linked = h.root / 'linked'
+    subprocess.run(['git', '-C', str(h.repo), 'worktree', 'add', '-qb', 'linked', str(linked)],
+                   check=True, capture_output=True)
+    assert h.raw('jobs', '-C', str(linked)).returncode == 0
+    r = h.raw('delegate', '-C', str(linked), '--file', 'notes.md', '--', 'summarise')
+    assert r.returncode == 0, r.stderr

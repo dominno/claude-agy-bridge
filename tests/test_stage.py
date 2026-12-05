@@ -832,3 +832,41 @@ def test_r6_real_root_home_project_is_accepted(tmp_path, monkeypatch):
     finally:
         import shutil
         shutil.rmtree(project)
+
+
+@pytest.mark.parametrize('damage', [None, 'arbitrary', 'backlink', 'target-link', 'parent-link',
+                                    'commondir-link', 'gitdir-link', 'wrong-common'])
+def test_linked_worktree_root(tmp_path, damage):
+    import subprocess
+    repo = tmp_path / 'main'
+    repo.mkdir()
+    def git(*args):
+        subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True)
+    git('init', '-q')
+    git('-c', 'user.name=Test', '-c', 'user.email=t@example.org', 'commit', '--allow-empty', '-qm', 'initial')
+    linked = tmp_path / 'linked'
+    git('worktree', 'add', '-qb', 'linked', str(linked))
+    marker = linked / '.git'
+    from pathlib import Path
+    target = Path(marker.read_text().strip().removeprefix('gitdir: '))
+    if damage == 'arbitrary':
+        marker.write_text('gitdir: ' + str(repo) + '\n')
+    elif damage == 'backlink':
+        (target / 'gitdir').write_text(str(repo / '.git') + '\n')
+    elif damage in ('target-link', 'parent-link'):
+        alias = tmp_path / 'alias'
+        destination = target if damage == 'target-link' else target.parent
+        alias.symlink_to(destination, target_is_directory=True)
+        marker.write_text('gitdir: ' + str(alias if damage == 'target-link' else alias / target.name) + '\n')
+    elif damage in ('commondir-link', 'gitdir-link'):
+        metadata = target / damage.removesuffix('-link')
+        saved = target / 'saved'
+        metadata.rename(saved)
+        metadata.symlink_to(saved)
+    elif damage == 'wrong-common':
+        (target / 'commondir').write_text(str(tmp_path) + '\n')
+    if damage:
+        with pytest.raises(stage.Refused):
+            stage.check_root(str(linked))
+    else:
+        stage.check_root(str(linked))
