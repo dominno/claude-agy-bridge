@@ -233,3 +233,29 @@ A stored verdict is a reader assertion, not a security signature; do not invent 
 - [Implementation jobs](references/IMPLEMENT.md)
 - [Threat model](references/THREAT_MODEL.md), [agy compatibility](references/COMPAT.md) and
   [manual test plan](references/MANUAL_TEST.md)
+
+### Owner-reviewed R5 false positives
+
+Synthetic secrets in tests can be reviewed locally with:
+
+```sh
+agy-bridge r5-allow add -C /absolute/repository --file tests/redaction.py --reason "synthetic redaction fixture"
+agy-bridge r5-allow list
+agy-bridge r5-allow remove 1
+```
+
+`add` shows each rule, line and only the first/last three matched bytes, then asks for confirmation
+(`--yes` records without prompting). It records one entry per exact match; `list` displays metadata and
+SHA-256 digests, never matched text. Indices for `remove` are one-based.
+
+The owner list is `~/.agy-bridge/r5-allow.json`, using the OS account home rather than caller-controlled
+HOME. It must be an owner-only regular file (0600 or stricter), owned by the current uid, outside every
+repository, with no symlink in its path. Unsafe or malformed lists are ignored with a warning; maintenance
+refuses to overwrite them. Repository configuration can still only add restrictions.
+
+An exception binds repository realpath, relative file path, rule ID and SHA-256 of exact matched bytes.
+Linked worktrees share their main checkout's identity. Changed values and every unlisted match are still
+refused. Shared staging enforces this for delegate, implement, queued jobs and dry runs; diagnostics report
+owner-allowed matches, including when another match still refuses the file. Task text and filenames retain
+normal R5 checks. The test-only `AGY_BRIDGE_R5_ALLOW` override requires both the package test marker and
+`AGY_BRIDGE_TEST_MODE=1`; it is ignored in production.

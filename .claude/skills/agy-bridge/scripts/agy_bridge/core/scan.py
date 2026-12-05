@@ -181,7 +181,7 @@ def _example_context(buf):
     return starts, last_tokens, next_tokens
 
 
-def _matches(buf: bytes, allow_fragments=()):
+def exact_matches(buf: bytes, allow_fragments=()):
     allowed = {fragment.encode("ascii") for fragment in allow_fragments
                if fragment in EXAMPLE_FRAGMENTS}
     starts, last_tokens, next_tokens = _example_context(buf) if allowed else ([], [], [])
@@ -196,7 +196,12 @@ def _matches(buf: bytes, allow_fragments=()):
                     line = bisect_right(starts, match.start()) - 1
                     if last_tokens[line] < match.end()+1 and next_tokens[line] < 0:
                         continue
-            yield rule_id, match.start()
+            yield rule_id, match
+
+
+def _matches(buf: bytes, allow_fragments=()):
+    for rule, match in exact_matches(buf, allow_fragments):
+        yield rule, match.start()
 
 
 def first_hit_line(buf: bytes, allow_fragments=()) -> int:

@@ -338,3 +338,18 @@ the network.
 queue. It checks existing worker locks without creating them. The listing excludes task text, AGY profiles, check
 arguments and output, conversation IDs, and patch contents. An unreadable job produces a warning alongside the
 other entries. Cancellation targets the observed run ID, so a request for a previous run cannot cancel its replacement.
+
+## Owner-held exact R5 exceptions
+
+The owner may deliberately transmit reviewed false positives, including synthetic credentials used by
+redaction tests. `r5-allow add|list|remove` maintains an external owner-only list. Each authorization binds
+the canonical repository (main checkout for a validated linked worktree), relative path, scanner rule and
+SHA-256 of the precise matched bytes. All overlapping rule matches need authorization. Additional or
+changed matches fail closed, and no R1/R6 restriction, filename check or task-text scan is lifted.
+
+The list lives outside repositories so a repository patch or sandboxed implementation cannot authorize
+its own inputs. Regular-file, uid, permission and symlink checks protect loading; invalid lists warn and
+provide no exceptions. Production ignores environment path overrides and uses the OS account home.
+This does not defend against an already hostile process with the owner's uid and unrestricted access to
+the owner's home (an existing out-of-scope threat). Owner maintenance operations must run outside an
+executor's repository-only write sandbox. Hashes authorize exact bytes, not the truth of a supplied reason.

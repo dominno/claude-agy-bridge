@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add owner-held exact R5 exceptions in `~/.agy-bridge/r5-allow.json` and `r5-allow add|list|remove`.
+  Repository/path/rule/matched-byte hashes bind each review; unsafe lists fail closed and linked worktrees
+  share main-checkout entries. Shared staging applies the list to delegate, implement and queue dry runs.
+
 - Accept genuine linked Git worktrees for `implement`, `delegate` and `jobs -C`. External
   `gitdir:` targets require common-directory metadata and an exact checkout back-link; forged
   pointers and symlinked external metadata remain refused. Regression tests cover staging,
