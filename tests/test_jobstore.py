@@ -125,7 +125,7 @@ def test_resume_resets_last_activity_and_records_new_start(state_home, monkeypat
 def test_worker_reports_job_deadline_without_starting_an_edit(state_home, monkeypatch):
     job, state = _operational_job(jobstore.store_root(create=True))
     work = SimpleNamespace(tree=job / 'tree')
-    monkeypatch.setattr(workspace, 'load', lambda *args: work)
+    monkeypatch.setattr(workspace, 'load', lambda *args, **kwargs: work)
     monkeypatch.setattr(workspace, 'export_diff', lambda _: SimpleNamespace(paths=()))
     monkeypatch.setattr(implement_work, '_profile', lambda *args: state['profile'])
     monkeypatch.setattr(agy, 'find_agy', lambda _: '/trusted/agy')

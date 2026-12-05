@@ -309,6 +309,30 @@ def _check_text(rel: str, data: bytes, allow_fragments=()) -> List[Refusal]:
 
 
 
+def check_owner_text(rel, data, owner_repo=None, allow_fragments=(), owner_keys=None):
+    """Apply the same exact owner exceptions to staging and implementation copies."""
+    from . import r5_allow
+    from .scan import exact_matches
+    if owner_keys is None:
+        owner_keys = r5_allow.keys(r5_allow.load()) if owner_repo else set()
+    owner_repo = r5_allow.repository(owner_repo) if owner_repo else None
+    bad = _check_text(rel, data, allow_fragments)
+    if bad and bad[0].rule == "R5" and owner_keys:
+        remaining = []
+        accepted = 0
+        for rule, match in exact_matches(data, allow_fragments):
+            if r5_allow.key(owner_repo, rel, rule, match.group()) in owner_keys:
+                accepted += 1
+            else:
+                remaining.append(match.start())
+        if accepted:
+            import warnings
+            warnings.warn("R5: %d match(es) allowed by the owner list" % accepted, UserWarning)
+            bad = ([Refusal("R5", "key-shaped string; %d other match(es) allowed by the owner list" % accepted,
+                            rel, len(remaining), data[:min(remaining)].count(b"\n") + 1)] if remaining else [])
+    return bad
+
+
 def load_allow_fragments(root_fd, roots, path, extra_deny):
     if path is None:
         return ()
@@ -458,7 +482,6 @@ def _read_selected(root_fd, ordered, max_file_bytes, max_bytes, extra_deny, dead
                    prepared: Prepared, refusals: List[Refusal], owner_repo=None) -> None:
     """Step 3: read each selected file once, then check and scan that buffer."""
     from . import r5_allow
-    from .scan import exact_matches
     owner_keys = r5_allow.keys(r5_allow.load())
     owner_repo = r5_allow.repository(owner_repo) if owner_repo else None
     total = 0
@@ -486,20 +509,7 @@ def _read_selected(root_fd, ordered, max_file_bytes, max_bytes, extra_deny, dead
         if total > max_bytes:  # stop before scanning more data than the limit allows
             refusals.append(Refusal("R6", "total input is over the size limit", rel))
             break
-        bad = _check_text(rel, data, allowed)
-        if bad and bad[0].rule == "R5" and owner_keys:
-            remaining = []
-            accepted = 0
-            for rule, match in exact_matches(data, allowed):
-                if r5_allow.key(owner_repo, rel, rule, match.group()) in owner_keys:
-                    accepted += 1
-                else:
-                    remaining.append(match.start())
-            if accepted:
-                import warnings
-                warnings.warn("R5: %d match(es) allowed by the owner list" % accepted, UserWarning)
-                bad = ([Refusal("R5", "key-shaped string; %d other match(es) allowed by the owner list" % accepted,
-                                rel, len(remaining), data[:min(remaining)].count(b"\n") + 1)] if remaining else [])
+        bad = check_owner_text(rel, data, owner_repo, allowed, owner_keys)
         refusals.extend(bad)
         if not bad:
             prepared.entries.append(Entry(rel, data, hashlib.sha256(data).hexdigest(), bool(mode & stat.S_IXUSR)))

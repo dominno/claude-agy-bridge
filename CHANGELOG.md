@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Honor the same owner-held R5 exceptions in real implementation workers as in dry runs.
+  Workspace rescans use the source repository identity (including linked worktrees),
+  reload owner authorization, and still refuse unlisted matches and paths.
+
 - Add owner-held exact R5 exceptions in `~/.agy-bridge/r5-allow.json` and `r5-allow add|list|remove`.
   Repository/path/rule/matched-byte hashes bind each review; unsafe lists fail closed and linked worktrees
   share main-checkout entries. Shared staging applies the list to delegate, implement and queue dry runs.
