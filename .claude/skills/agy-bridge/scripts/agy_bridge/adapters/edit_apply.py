@@ -123,7 +123,7 @@ def _preimage(root_fd, rel, approved):
     return image
 
 
-def _blobs(scratch, env, entries):
+def _blobs(scratch, env, entries, owner_repo):
     if not entries:
         return {}
     request = b''.join(oid + b'\n' for _, oid in entries.values())
@@ -145,7 +145,7 @@ def _blobs(scratch, env, entries):
         end = start + length
         if data[end:end + 1] != b'\n':
             raise ApplyError('Git returned a truncated blob')
-        refusal = stage._check_text(rel, data[start:end])
+        refusal = stage.check_owner_text(rel, data[start:end], owner_repo=owner_repo)
         if refusal:
             raise ApplyError(stage.describe(refusal[0]))
         files[rel] = workspace.WorkspaceFile(data[start:end], executable)
@@ -155,7 +155,7 @@ def _blobs(scratch, env, entries):
     return files
 
 
-def _review_patch(scratch, env, before, expected, patch):
+def _review_patch(scratch, env, before, expected, patch, owner_repo):
     workspace.run_git(['init', '-q', '--template='], scratch, env)
     workspace.git_tree(scratch, 'approved', before, env)
     index_env = dict(env, GIT_INDEX_FILE=os.fspath(scratch / 'approved.index'))
@@ -173,7 +173,7 @@ def _review_patch(scratch, env, before, expected, patch):
                 not re.fullmatch(rb'[0-9a-f]{40}|[0-9a-f]{64}', oid)):
             raise ApplyError('patch attempts to update an unapproved path or file type')
         entries[rel] = (mode == b'100755', oid)
-    after = _blobs(scratch, env, entries)
+    after = _blobs(scratch, env, entries, owner_repo)
     if workspace.change_inventory(before, after) != expected:
         raise ApplyError('patch does not match the reviewed change inventory')
     workspace.check_new_text(before, after, tuple((kind, rel) for rel, kind in expected.items()), ApplyError)
@@ -437,7 +437,8 @@ def _reviewed_intent(root_fd, snapshot, expected, patch, binding, stored):
     temp_parent = os.path.realpath(tempfile.gettempdir())
     with tempfile.TemporaryDirectory(prefix='agy-approved-patch-', dir=temp_parent) as directory:
         scratch = Path(directory)
-        reviewed = _review_patch(scratch, workspace.git_env(scratch), original_files, expected, patch)
+        reviewed = _review_patch(scratch, workspace.git_env(scratch), original_files, expected, patch,
+                                 owner_repo=binding['repository'])
     intent = _Intent(token, before, _after_images(before, reviewed))
     record = _record_intent(binding, intent)
     if stored is not None and record != stored:
