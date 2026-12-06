@@ -579,3 +579,61 @@ sys.exit(main(sys.argv[1:]))
     assert status['phase'] == 'ready' and status['attempt'] == 1
     assert status['patch_sha256']
     assert src.read_text() == 'CANARY_SECRET\n'
+
+
+@pytest.mark.parametrize('candidate', ['listed', 'changed', 'extra', 'revoked'])
+def test_owner_r5_stage_implement_apply(tmp_path, monkeypatch, capsys, candidate):
+    from agy_bridge.cli import main
+    from test_implement import project
+
+    repo, _, profile, jobs = project.__wrapped__(tmp_path, monkeypatch)
+    rel = 'src/action-journal.test.ts'
+    source = repo / rel
+    before = 'CANARY_SECRET\n// before\n'
+    after = {
+        'listed': 'CANARY_SECRET\n// after\n',
+        'changed': 'CHANGED_SECRET\n// after\n',
+        'extra': 'CANARY_SECRET\nOTHER_SECRET\n// after\n',
+        'revoked': 'CANARY_SECRET\n// after\n',
+    }[candidate]
+    source.write_text(before)
+    subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+    subprocess.run(['git', '-C', str(repo), 'add', '.'], check=True)
+    subprocess.run(['git', '-C', str(repo), '-c', 'user.name=Test', '-c',
+                    'user.email=test@example.invalid', 'commit', '-qm', 'base'], check=True)
+    owner = tmp_path / 'allow.json'
+
+    def authorize(values):
+        owner.write_text(json.dumps([dict(repo=str(repo.resolve()), path=rel,
+            rule='credential-variable', sha256=hashlib.sha256(value.encode()).hexdigest(),
+            reason='fixture', added='2026-12-05', by='owner') for value in values]))
+        owner.chmod(0o600)
+
+    authorize(['CANARY_SECRET'])
+    monkeypatch.setenv('AGY_BRIDGE_R5_ALLOW', str(owner))
+    argv = ['implement', '-C', str(repo), '--profile', str(profile), '-f', rel]
+    assert main([*argv, '--dry-run', '--', 'update fixture']) == 0
+    # Permit the candidate during implementation, then revoke only its new keys
+    # before apply. This exercises the apply scan independently of worker scans.
+    authorize(['CANARY_SECRET', 'CHANGED_SECRET', 'OTHER_SECRET'])
+    fake = tmp_path / 'agy'
+    script = fake.read_text().replace("Path('src/app.py')", f'Path({rel!r})')
+    script = script.replace("file.write_text('result = 1\\n')", f'file.write_text({after!r})')
+    fake.write_text(script)
+    assert main([*argv, '--foreground', '--', 'update fixture']) == 0
+    job, = (jobs / 'implement').iterdir()
+    status = jobstore.status(job)
+    assert status['phase'] == 'ready' and status['attempt'] == 1
+    assert source.read_text() == before
+    authorize([] if candidate == 'revoked' else ['CANARY_SECRET'])
+    capsys.readouterr()
+    result = main(['implement-apply', job.name, '--sha256', status['patch_sha256']])
+    if candidate == 'listed':
+        assert result == 0
+        assert source.read_text() == after
+        assert jobstore.status(job)['phase'] == 'applied'
+    else:
+        assert result == 1  # CLI maps apply refusal to its public failure exit.
+        assert 'key-shaped' in capsys.readouterr().err
+        assert source.read_text() == before
+        assert not (job / 'apply-intent.json').exists()

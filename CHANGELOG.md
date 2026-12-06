@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Honor exact owner-held R5 exceptions when `implement-apply` scans resulting files,
+  using the job's source repository identity. Changed or additional unlisted matches
+  and revoked authorizations remain refused before publication.
+
 - Honor the same owner-held R5 exceptions in real implementation workers as in dry runs.
   Workspace rescans use the source repository identity (including linked worktrees),
   reload owner authorization, and still refuse unlisted matches and paths.
