@@ -52,10 +52,17 @@ FORBIDDEN_FRAGMENTS = ("skip-permission", "yolo", "dangerous", "bypass", "auto-a
 # verified way to pin session settings before delegating to those versions.
 _AUTO_DEFAULT_VERSION = (1, 5, 7)
 _BLOCKED_TOOLS = ("command", "unsandboxed", "read_url", "execute_url", "mcp")
+# Shell mode (implement --worktree --shell) allows only the command tool on top of edits; the OS sandbox around
+# AGY (adapters/edit_shell_macos.py) is what bounds those commands.
+_SHELL_ALLOWED = ("command",)
 
 
-def _session_settings(edit: bool, api_key_auth: bool = False, private_paths=GUEST_PRIVATE_PATHS) -> str:
-    denied = [action + "(*)" for action in _BLOCKED_TOOLS]
+def _session_settings(edit: bool, api_key_auth: bool = False, private_paths=GUEST_PRIVATE_PATHS,
+                      command_tool: bool = False) -> str:
+    if command_tool and not edit:
+        raise config.UsageError("shell mode is only available for editing turns")
+    allowed = [action + "(*)" for action in _SHELL_ALLOWED] if command_tool else []
+    denied = [action + "(*)" for action in _BLOCKED_TOOLS if action not in (_SHELL_ALLOWED if command_tool else ())]
     if edit:
         denied.extend(action + "(" + path + ")" for path in private_paths
                       for action in ("read_file", "write_file"))
@@ -65,7 +72,7 @@ def _session_settings(edit: bool, api_key_auth: bool = False, private_paths=GUES
         "agentMode": "accept-edits" if edit else "",
         "toolPermission": "request-review",
         "allowNonWorkspaceAccess": False,
-        "permissions": {"deny": denied, "ask": [], "allow": []},
+        "permissions": {"deny": denied, "ask": [], "allow": allowed},
     }
     if api_key_auth:
         settings["modelProvider"] = "gemini"
@@ -169,7 +176,7 @@ def require_edit_version(version):
 
 
 def build_edit_argv(version, exe, model, conversation_id, prompt, timeout_s, api_key_auth=False,
-                    private_paths=GUEST_PRIVATE_PATHS):
+                    private_paths=GUEST_PRIVATE_PATHS, command_tool=False):
     require_edit_version(version)
     if conversation_id is not None and not valid_conversation_id(conversation_id):
         raise config.UsageError("invalid saved AGY conversation ID")
@@ -179,7 +186,8 @@ def build_edit_argv(version, exe, model, conversation_id, prompt, timeout_s, api
     # The host timer is authoritative. Give it a short lead over the provider
     # timer, which still bounds the turn if the host supervisor is delayed.
     provider_timeout = "%ds" % (math.ceil(timeout_s) + 1)
-    settings = _session_settings(edit=True, api_key_auth=api_key_auth, private_paths=private_paths)
+    settings = _session_settings(edit=True, api_key_auth=api_key_auth, private_paths=private_paths,
+                                 command_tool=command_tool)
     argv = [exe, "--mode=accept-edits", "--settings", settings,
             "--disable-slash-commands", "--output-format", "stream-json",
             "--print-timeout", provider_timeout]
@@ -483,7 +491,7 @@ def run_edit_agy(
         wrap, max_out: int = config.MAX_OUT_BYTES, should_cancel=None,
         on_activity: Optional[Callable[[], None]] = None,
         version: Optional[Tuple[int, int, int]] = None, deadline=None,
-        private_paths=GUEST_PRIVATE_PATHS) -> EditRunResult:
+        private_paths=GUEST_PRIVATE_PATHS, command_tool: bool = False) -> EditRunResult:
     """Run one isolated coding turn under a relative limit and an optional job deadline."""
     started = time.monotonic()
     deadline = execution_deadline(started, timeout_s, deadline)
@@ -497,7 +505,8 @@ def run_edit_agy(
         if remaining <= 0:
             raise _StoppedBeforeLaunch("timeout")
         argv = wrap(build_edit_argv(version, exe, model, conversation_id, prompt, remaining,
-                                   api_key_auth="GEMINI_API_KEY" in env, private_paths=private_paths))
+                                   api_key_auth="GEMINI_API_KEY" in env, private_paths=private_paths,
+                                   command_tool=command_tool))
         _check_stop(should_cancel, deadline)
     except _StoppedBeforeLaunch as stopped:
         return _before_edit_launch(conversation_id, started, stopped.kind)

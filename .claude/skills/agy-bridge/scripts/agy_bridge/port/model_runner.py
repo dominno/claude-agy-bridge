@@ -131,7 +131,7 @@ class ModelRunner(Protocol):
                      on_conversation: Optional[Callable[[str], None]] = None, *, wrap, max_out: int = ...,
                      should_cancel=None, on_activity: Optional[Callable[[], None]] = None,
                      version: Optional[Tuple[int, int, int]] = None, deadline=None,
-                     private_paths=...) -> EditRunResult: ...
+                     private_paths=..., command_tool: bool = False) -> EditRunResult: ...
 
 
 use = Slot('model runner')
