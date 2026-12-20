@@ -28,6 +28,8 @@ _BSDINFO_SIZE = 136
 _ZOMBIE = 5
 _FILTER_NONE, _FILTER_PATH = 0, 1
 POLL_S = 0.02
+DETECTION_PASSES = 5
+DETECTION_GAP_S = 0.05
 
 
 class ProcessGuardError(RuntimeError):
@@ -78,17 +80,24 @@ class Tracker:
         self._lock = threading.Lock()
 
     def poll(self):
-        """Record every new descendant visible now (repeated until no new one is found in the listing)."""
+        """Record every new descendant visible now (repeated until no new one is found in the listing).
+
+        A parent counts only while it is alive with its recorded start time: a recorded process that exited, or
+        whose PID now belongs to another process, is dropped, so a reused PID never vouches for its children.
+        """
         if self._library is None:
             return
         with self._lock:
-            pending = {}
+            current = {}
             for pid in _pids(self._library):
-                if pid in self.proven or pid == self.root:
-                    continue
                 info = _info(self._library, pid)
-                if info is not None and self._others.get(pid) != info[2]:
-                    pending[pid] = info
+                if info is not None:
+                    current[pid] = info
+            for pid, start in list(self.proven.items()):
+                if pid not in current or current[pid][2] != start:
+                    del self.proven[pid]
+            pending = {pid: info for pid, info in current.items()
+                       if pid not in self.proven and pid != self.root and self._others.get(pid) != info[2]}
             parents = set(self.proven) | {self.root}
             changed = True
             while changed:
@@ -168,7 +177,7 @@ def reap(tracker, wait_s=3.0):
         time.sleep(0.05)
 
 
-def detached(marker, other, since_us):
+def detached(marker, other, since_us, passes=DETECTION_PASSES):
     """PIDs of this user's processes started at or after `since_us` that run under the policy allowing `marker`.
 
     Detection only: the result is never signalled. Both files must exist; a missing file reads as denied under
@@ -182,14 +191,17 @@ def detached(marker, other, since_us):
     check.restype = ctypes.c_int
     library = _libproc()
     marker, other = os.path.realpath(marker).encode(), os.path.realpath(other).encode()
-    found = []
-    for pid in _pids(library):
-        info = _info(library, pid)
-        if pid == os.getpid() or info is None or info[3] or info[1] != os.getuid() or info[2] < since_us:
-            continue
-        pid_c = ctypes.c_int(pid)
-        if (check(pid_c, None, ctypes.c_int(_FILTER_NONE)) == 1
-                and check(pid_c, b'file-read-metadata', ctypes.c_int(_FILTER_PATH), ctypes.c_char_p(marker)) == 0
-                and check(pid_c, b'file-read-metadata', ctypes.c_int(_FILTER_PATH), ctypes.c_char_p(other)) == 1):
-            found.append(pid)
-    return found
+    found = set()
+    for number in range(passes):  # several passes: a process that keeps forking new PIDs is caught in one of them
+        if number:
+            time.sleep(DETECTION_GAP_S)
+        for pid in _pids(library):
+            info = _info(library, pid)
+            if pid == os.getpid() or info is None or info[3] or info[1] != os.getuid() or info[2] < since_us:
+                continue
+            pid_c = ctypes.c_int(pid)
+            if (check(pid_c, None, ctypes.c_int(_FILTER_NONE)) == 1
+                    and check(pid_c, b'file-read-metadata', ctypes.c_int(_FILTER_PATH), ctypes.c_char_p(marker)) == 0
+                    and check(pid_c, b'file-read-metadata', ctypes.c_int(_FILTER_PATH), ctypes.c_char_p(other)) == 1):
+                found.add(pid)
+    return sorted(found)

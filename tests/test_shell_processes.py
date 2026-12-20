@@ -118,3 +118,28 @@ def test_off_macos_nothing_is_listed_or_signalled(monkeypatch, tmp_path):
     tracker = shell_processes.Tracker()
     tracker.poll()
     assert tracker.proven == {} and shell_processes.detached('/x', '/y', 0) == []
+
+
+@darwin_only
+def test_a_reused_or_dead_pid_never_vouches_for_children(no_kill):
+    # The tracker's root does not exist, so nothing is proven by descent from it. A stale record for a live
+    # process of this test (as after PID reuse: same PID, another start time) must not make its new child proven.
+    tracker = shell_processes.Tracker(root=2 ** 30)
+    parent = subprocess.Popen(['/bin/bash', '-c', '/bin/sleep 0.3; /bin/sleep 1 & echo $!; wait'],
+                              stdout=subprocess.PIPE, text=True)
+    library = shell_processes._libproc()
+    tracker.proven[parent.pid] = shell_processes._info(library, parent.pid)[2] - 5_000_000
+    tracker.poll()
+    assert parent.pid not in tracker.proven  # dropped: its start time does not match the record
+    child = int(parent.stdout.readline())
+    tracker.poll()
+    assert child not in tracker.proven and tracker.alive() == []
+    with pytest.raises(shell_processes.ProcessGuardError):
+        shell_processes._signal(tracker, child)
+    dead = subprocess.Popen(['/usr/bin/true'])
+    dead.wait()
+    tracker.proven[dead.pid] = tracker.since + 1
+    tracker.poll()
+    assert dead.pid not in tracker.proven  # a recorded process that exited is dropped
+    parent.wait()
+    assert no_kill.calls == []
