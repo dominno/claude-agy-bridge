@@ -124,9 +124,10 @@ def git_executable():
 
 # Host Git never runs a program named by repository configuration: no hooks (core.hooksPath, which a repository
 # can point at files an agent wrote), no fsmonitor daemon, no transport (so no lazy fetch of a partial clone and no
-# remote helper) and no recursion into submodules. -c reaches Git's own child processes too.
+# remote helper) and no recursion into submodules (status passes --ignore-submodules=all itself; diffs keep
+# showing gitlinks so the export can refuse them). -c reaches Git's own child processes too.
 NO_PROGRAMS = ('-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never',
-               '-c', 'submodule.recurse=false', '-c', 'diff.ignoreSubmodules=all')
+               '-c', 'submodule.recurse=false')
 
 
 def run_git(args, cwd, env, data=b'', check=True, timeout=15):

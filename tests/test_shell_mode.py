@@ -927,7 +927,7 @@ def test_host_git_runs_without_transports_submodule_recursion_or_lazy_fetch(monk
     workspace.run_git(['status'], str(tmp_path), {'HOME': str(tmp_path)})
     argv, env = calls[0]
     for setting in ('core.hooksPath=/dev/null', 'core.fsmonitor=false', 'protocol.allow=never',
-                    'submodule.recurse=false', 'diff.ignoreSubmodules=all'):
+                    'submodule.recurse=false'):
         assert setting in argv
     assert env['GIT_NO_LAZY_FETCH'] == '1'
 

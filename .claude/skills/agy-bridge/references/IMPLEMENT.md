@@ -233,8 +233,9 @@ agy-bridge jobs start --worktree "$PWD/../project-task" --shell \
   Repositories with submodules (a gitlink or `.gitmodules` at the base commit) are refused: Git would run a second
   Git inside each submodule with that repository's own configuration. Every Git command the bridge runs on the host
   has hooks, fsmonitor, every transport (so no lazy fetch and no remote helper) and submodule recursion switched off
-  (`-c core.hooksPath=/dev/null -c core.fsmonitor=false -c protocol.allow=never -c submodule.recurse=false
-  -c diff.ignoreSubmodules=all`, `GIT_NO_LAZY_FETCH=1`), and diffs never run external diff or textconv programs.
+  (`-c core.hooksPath=/dev/null -c core.fsmonitor=false -c protocol.allow=never -c submodule.recurse=false`,
+  `GIT_NO_LAZY_FETCH=1`, status with `--ignore-submodules=all`), and diffs never run external diff or textconv
+  programs.
 - **What AGY may do.** Edit files and run commands. Its session settings allow the `command` tool and still deny
   URL tools, MCP and `unsandboxed`. `--file`, `--glob`, `--check` and `--gemini-api-key` are refused in shell mode
   (commands would see an API key; use a signed-in profile). `--write-dir` still limits where changes may be; the
