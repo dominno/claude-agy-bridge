@@ -18,7 +18,9 @@
   every resumed turn, and refused or untrusted worktrees cannot be resumed or applied. Read-only paths are never
   executable. Repositories with submodules are refused, nested repositories are refused before host Git runs, the
   Git configuration is checked against an allow-list, host Git has transports and submodule recursion off, and
-  every loadable file changed in an ignored path is listed (new `.pyc` files are refused).
+  every loadable file changed in an ignored path is listed (new `.pyc` files are refused). Settings that hide
+  changes from the diff (sparse checkout, ignored file modes, line-ending conversion) are refused, and a scan that
+  cannot finish refuses the job.
 
 - Honor exact owner-held R5 exceptions when `implement-apply` scans resulting files,
   using the job's source repository identity. Changed or additional unlisted matches

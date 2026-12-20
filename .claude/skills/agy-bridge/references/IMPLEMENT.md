@@ -224,11 +224,16 @@ agy-bridge jobs start --worktree "$PWD/../project-task" --shell \
   `column`, `url`, `http`, `lfs`, `safe`. Any other section is refused (`filter`, `include`, `includeIf`,
   `credential`, `protocol`, `submodule`, `sendemail`, `gpg`, `difftool`, `mergetool`, `uploadpack`, a tool's own
   section). Inside the accepted sections, refused: any key whose last part names a command, program, proxy, helper,
-  driver, password, token, secret, `uploadpack`, `receivepack`, `vcs`, `textconv`, `external`, a cookie file, an
-  extra header or a client key or certificate; `core.worktree`, `core.gitProxy`, `core.alternateRefsCommand`,
+  driver, hook, password, token, secret, `uploadpack`, `receivepack`, `vcs`, `textconv`, `external`, a cookie
+  file, an extra header or a client key or certificate; `core.worktree`, `core.gitProxy`, `core.alternateRefsCommand`,
   `core.sshCommand`, `core.askPass`, `remote.*.promisor`, `remote.*.partialCloneFilter`, `extensions.partialClone`,
-  `merge.*.driver` and `diff.*.command`/`textconv`. Also refused: user information in a URL (an SSH user name alone
-  such as `ssh://git@host` is fine) and any URL with a query string. The check runs when the job is created, again
+  `merge.*.driver`, `diff.*.command`/`textconv`, `core.pager`, `core.editor`, `lfs.customtransfer.*` and
+  `lfs.standaloneTransferAgent`. Settings that would hide a change from the reviewed diff are accepted only with
+  their harmless value: `core.sparseCheckout`, `core.sparseCheckoutCone` and `index.sparse` must be false,
+  `core.fileMode` true and `core.autocrlf` false. Also refused: user information in a URL (an SSH user name alone
+  such as `ssh://git@host` is fine), any URL with a query string and the `ext::`/`fd::` remote helpers. As a second
+  line, the scan treats a path tracked at the base commit as covered by the diff only while its type and mode are
+  unchanged; any other change Git did not export is scanned like an ignored file. The check runs when the job is created, again
   when each turn starts, before each export and at `jobs apply`; a refused key is named without its credential.
   Repositories with submodules (a gitlink or `.gitmodules` at the base commit) are refused: Git would run a second
   Git inside each submodule with that repository's own configuration. Every Git command the bridge runs on the host
@@ -267,11 +272,12 @@ agy-bridge jobs start --worktree "$PWD/../project-task" --shell \
   so a bytecode file was written on purpose. Nested repositories (a `.git` moved in from elsewhere) are refused
   before the bridge runs any Git command on the worktree, and a worktree that holds a nested repository before the
   first turn is refused. Every other changed file in an ignored path that is not plainly inert data (`.txt`,
-  `.log`, `.md`, `.csv`, images, audio, video, `.map`) is always listed in `ignored_changes`, because something
+  `.log`, `.md`, `.csv`, images, audio, video, `.map`; but `CMakeLists.txt` and `requirements*.txt` count as
+  loadable) is always listed in `ignored_changes`, because something
   could load or run it (scripts, libraries, `.json`, `.toml`, `.cfg`, a `Makefile`, an extensionless file a shell
   could source); more than 500 of those fail the job. Inert files, new folders and removed entries are listed up to
   20, and everything is counted in `ignored_changes_total`. None of it is in the patch. The scan runs even when the
-  export fails. The inventory is taken once, before the
+  export fails, and a scan that cannot finish (a folder it cannot list, too many entries) refuses the job. The inventory is taken once, before the
   first turn, and kept in the job folder: every later turn (`jobs resume`) is compared with it, so a second turn
   cannot launder what the first one left. A job with `worktree_refused` or `worktree_untrusted` cannot be resumed
   or applied; discard that worktree. A refusal also wins when the turn itself failed or timed out.
