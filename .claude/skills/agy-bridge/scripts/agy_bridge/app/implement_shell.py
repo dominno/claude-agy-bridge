@@ -5,6 +5,14 @@ and starts the usual detached worker. AGY runs under the shell Seatbelt policy (
 its working directory in the worktree. The result is the worktree's diff against the base, recorded like a snapshot
 patch (patch-<sha256>.diff, `jobs patch`); the files stay in the worktree, and `jobs apply --sha256` only confirms
 that the worktree still holds exactly the reviewed diff. The lead commits. The snapshot mode stays the default.
+
+During the turn the worker records its own process tree (children of the worker and their children, by parent
+PID, user and start time). After the turn it stops only recorded processes, and fails the job when one stays.
+A process that left the tree before it was recorded (fork, setsid, fork) is never signalled: the turn's policy
+lets its processes stat one marker file, and a running process under that policy after the turn fails the job
+closed (worktree_untrusted: discard the worktree). All of this happens before anything is exported. The whole worktree, ignored paths included, is inventoried before
+the turn and compared after it: Git metadata, denied customization names, links and executables left outside the
+reviewed diff refuse the job; other ignored-path changes are reported in the job status.
 """
 from __future__ import annotations
 
@@ -16,7 +24,7 @@ import time
 import uuid
 
 from ..core import config, shell_config
-from ..port import edit_sandbox, job_store, model_runner, safety
+from ..port import edit_sandbox, job_store, model_runner, safety, shell_sandbox
 from ..port import worktree as worktree_port
 from . import implement_work
 from .implement_work import _Finished, _Run, _finish, _validate_scope
@@ -58,7 +66,7 @@ def _plan(args):
             'turn_timeout_s': config.parse_duration(args.turn_timeout),
             'job_timeout_s': config.parse_duration(args.job_timeout, max_seconds=24 * 3600, label='job timeout',
                                                    ascii_lowercase_only=True),
-            'check_configured': False}
+            'check_configured': False, 'worktree_exec': shell_config.worktree_exec(info['root'])}
     return task, info, plan
 
 
@@ -67,8 +75,7 @@ def submit(args):
     task, info, plan = _plan(args)
     model = config.validate_model(args.model)
     profile = implement_work._profile(args.profile, info['root']) if args.profile else None
-    sandbox = edit_sandbox.use()
-    tools, reads = sandbox.shell_allowances(plan['toolchain'], plan['read_only'], profile=profile)
+    tools, reads = shell_sandbox.use().shell_allowances(plan['toolchain'], plan['read_only'], profile=profile)
     if args.dry_run:
         import json
         print(json.dumps(dict(plan, sandbox_toolchain=tools, sandbox_read_only=reads), ensure_ascii=True, indent=2))
@@ -77,8 +84,10 @@ def submit(args):
         raise config.UsageError('--profile must name a dedicated home using an absolute path')
     store = job_store.use()
     root = store.store_root(create=True)
-    if os.path.commonpath((str(root.resolve()), info['root'])) == info['root']:
-        raise config.UsageError('the bridge job store may not be inside the worktree')
+    store_path = str(root.resolve())
+    for folder in (info['root'], profile):
+        if os.path.commonpath((store_path, folder)) in (store_path, folder):
+            raise config.UsageError('the bridge job store, the worktree and the profile must be separate folders')
     job = root / uuid.uuid4().hex
     state = dict(plan, job_id=job.name, phase='prepared', created_at=time.time(), task=task, manifest=[],
                  extra_deny=list(info['extra_deny']), owner_repository=info['repository'], profile=profile,
@@ -96,9 +105,41 @@ def submit(args):
     return job
 
 
-def _paths(state):
+def _markers(job, state):
+    """The run's marker file (the turn's processes may stat it) and an existing sibling they may not."""
+    name = state.get('process_marker')
+    return (str(Path(job) / name), str(Path(job) / (name + '.other'))) if name else (None, None)
+
+
+def _new_marker(job, state):
+    name = 'process-%s.marker' % uuid.uuid4().hex
+    for item in (name, name + '.other'):
+        job_store.use().write(job, item, b'')
+    state.update(process_marker=name, turn_started_us=int(time.time() * 1_000_000) - 1_000)
+    return _markers(job, state)[0]
+
+
+def _check_detached(job, state):
+    """Fail closed when a process under the turn's policy still runs outside the recorded tree (never signalled)."""
+    marker, other = _markers(job, state)
+    if marker and shell_sandbox.use().detached(marker, other, state['turn_started_us']):
+        state.update(worktree_untrusted=True, failure_kind='survivor_untrusted')
+        raise config.UsageError('a process of the job detached from the turn and is still running; it was not '
+                                'stopped because it cannot be proven to be the job\'s. Treat the worktree as '
+                                'untrusted: discard it and start again in a fresh worktree')
+
+
+def _stop_turn(job, state, tracker):
+    """Stop the turn's recorded processes, then check for detached ones."""
+    if tracker is not None:
+        shell_sandbox.use().reap(tracker)
+    _check_detached(job, state)
+
+
+def _paths(state, marker=None):
     return {'worktree': state['worktree'], 'git_dirs': state['git_dirs'], 'profile': state['profile'],
-            'toolchain': state['toolchain'], 'read_only': state['read_only'], 'extra_deny': state['extra_deny']}
+            'toolchain': state['toolchain'], 'read_only': state['read_only'], 'extra_deny': state['extra_deny'],
+            'marker': marker, 'worktree_exec': state.get('worktree_exec', False)}
 
 
 def _export(state):
@@ -106,8 +147,17 @@ def _export(state):
                                       state['owner_repository'])
 
 
-def _save(job, state):
+def _save(job, state, before=None, tracker=None):
+    _stop_turn(job, state, tracker)
     changes = _export(state)
+    if before is not None:
+        found = worktree_port.use().scan(state['worktree'], state['base_commit'], before,
+                                         [path for _, path in changes.paths], state['extra_deny'])
+        state.update(ignored_changes=found['reported'], ignored_changes_total=found['reported_total'])
+        if found['refused']:
+            state['worktree_refused'] = found['refused'][:5]
+            raise config.UsageError('the job left refused entries outside the reviewed diff (ignored paths '
+                                    'included): ' + '; '.join(found['refused'][:5]))
     _validate_scope(state, (path for _, path in changes.paths))
     implement_work._checkpoint(job, state, changes)
     return changes
@@ -119,15 +169,15 @@ def _check_head(state):
                                 % state['base_commit'])
 
 
-def _turn(run, exe, version):
+def _turn(run, exe, version, marker):
     state = run.state
     remaining = run.deadline - time.monotonic()
     if remaining <= 0:
         raise _Finished(run.finish('timed_out', config.EXIT_TIMEOUT))
     state.update(phase='running', attempt=1)
     run.save()
-    sandbox = edit_sandbox.use()
-    paths = _paths(state)
+    sandbox = shell_sandbox.use()
+    paths = _paths(state, marker)
     scopes = 'the whole worktree' if state['write_dirs'] == ['.'] else ', '.join(state['write_dirs'])
     prompt = PROMPT % scopes + state['task']
     return model_runner.use().run_edit_agy(
@@ -142,6 +192,13 @@ def work(job):
     """The worker body for a shell-mode job: one AGY turn, then the worktree diff as the reviewable patch."""
     state = job_store.use().load(job)
     run = _Run(job, state, time.monotonic() + state['job_timeout_s'])
+    inventory = {}
+
+    def save_partial():
+        try:
+            _save(job, state, inventory.get('before'), inventory.get('tracker'))
+        except edit_sandbox.CleanupError:
+            state['failure_kind'] = 'cleanup_unconfirmed'
 
     def body():
         if run.should_cancel():
@@ -150,18 +207,28 @@ def work(job):
         implement_work._profile(state['profile'], state['worktree'])
         agy = model_runner.use()
         exe = agy.find_agy(state['worktree'])
-        version = agy.parse_version(edit_sandbox.use().shell_preflight(
+        version = agy.parse_version(shell_sandbox.use().shell_preflight(
             exe=exe, should_cancel=run.should_cancel, deadline=run.deadline, **_paths(state)))
         agy.require_edit_version(version)
-        result = _turn(run, exe, version)
-        implement_work._after_turn(run, None, result, None, save=lambda: _save(job, state))
+        marker = _new_marker(job, state)
+        inventory['before'] = worktree_port.use().snapshot(state['worktree'])
+        inventory['tracker'] = shell_sandbox.use().track()
+        result = _turn(run, exe, version, marker)
+        implement_work._after_turn(run, None, result, None,
+                                   save=lambda: _save(job, state, inventory['before'], inventory['tracker']))
         return run.finish('ready', 0)
 
-    return implement_work.guarded(run, body, lambda: _save(job, state))
+    return implement_work.guarded(run, body, save_partial)
 
 
 def confirm(job, state):
-    """`jobs apply` for a shell-mode job: the reviewed diff must still be exactly what the worktree holds."""
+    """`jobs apply` for a shell-mode job: no process under the turn's policy is running (checked, never
+    signalled), and the reviewed diff must still be exactly what the worktree holds (exported again just before
+    the job is marked applied)."""
+    if state.get('worktree_untrusted'):
+        raise config.UsageError('the worktree of this job is untrusted (a process detached from the turn); '
+                                'discard it and start again in a fresh worktree')
+    _check_detached(job, state)
     _check_head(state)
     changes = _export(state)
     if hashlib.sha256(changes.diff).hexdigest() != state['patch_sha256']:

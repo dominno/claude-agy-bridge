@@ -6,6 +6,7 @@ import fcntl
 import json
 import math
 import os
+import re
 from pathlib import Path
 import stat
 import time
@@ -24,7 +25,8 @@ _READ_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _SUMMARY = ('job_id', 'phase', 'repository', 'created_at', 'started_at', 'updated_at', 'attempt', 'last_agy_activity_at',
             'bridge_exit', 'check_inputs_changed')
 _PUBLIC = _SUMMARY + ('base_commit', 'conversation_id', 'detail', 'baseline_check_exit', 'check_exit',
-                      'changes', 'patch_sha256', 'failure_kind', 'mode')
+                      'changes', 'patch_sha256', 'failure_kind', 'mode', 'worktree_exec', 'ignored_changes',
+                      'ignored_changes_total', 'worktree_refused', 'worktree_untrusted')
 
 
 def _private(fd):
@@ -186,7 +188,11 @@ def _check_worktree_state(state):
     lists = [state.get(name) for name in ('git_dirs', 'toolchain', 'read_only')]
     if (state.get('manifest') != [] or not all(_is_path(path) for path in paths) or state['worktree'] !=
             state['repository'] or not all(_is_string_list(value) for value in lists) or state.get('check') is not None
-            or state.get('use_api_key') or not isinstance(state.get('base_commit'), str)):
+            or state.get('use_api_key') or not isinstance(state.get('base_commit'), str)
+            or not isinstance(state.get('worktree_exec', False), bool)
+            or not isinstance(state.get('turn_started_us', 0), int)
+            or not re.fullmatch(r'process-[0-9a-f]{32}[.]marker', state.get('process_marker') or
+                                'process-' + '0' * 32 + '.marker')):
         raise InvalidState('invalid shell-mode job settings')
 
 
