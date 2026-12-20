@@ -111,6 +111,9 @@ agy-bridge jobs start [-C ROOT] [-f PATH]... [--glob PATTERN]... [--write-dir DI
                       [--profile PATH] [--gemini-api-key] [--check JSON_ARGV]
                       [--model NAME] [--turn-timeout 25m] [--job-timeout 2h]
                       [--dry-run] [--foreground] -- "<task>"
+agy-bridge jobs start --worktree <ABS_PATH> --shell [--write-dir DIR]... [--toolchain PATH]...
+                      [--read-only PATH]... [--profile PATH] [--model NAME] [--turn-timeout 25m]
+                      [--job-timeout 2h] [--dry-run] [--foreground] -- "<task>"
 agy-bridge jobs show <job-id>
 agy-bridge jobs patch <job-id>
 agy-bridge jobs cancel <job-id>
@@ -137,6 +140,14 @@ accepts a JSON array such as `'["python3", "-m", "unittest", "discover", "-s", "
 fixed command offline on a copy of the actual candidate. This command may also run against the baseline to record a
 before-and-after result. `--turn-timeout` accepts 1 second to 1 hour. `--job-timeout` accepts 1 second to 24 hours per
 invocation. Resume starts a new invocation of the same job. [Setup and examples](IMPLEMENT.md).
+
+Shell mode (`--worktree <absolute path> --shell`, macOS only; both options together) runs AGY with its command tool
+directly in a clean linked git worktree instead of a snapshot. `--file`, `--glob`, `--check` and `--gemini-api-key`
+are refused; `--write-dir` defaults to `.`. `--toolchain PATH` and `--read-only PATH` add to the owner's
+`~/.agy-bridge/shell.json` for one job. The dry run prints the plan (`mode: worktree`, base commit, Git directories,
+toolchain and read-only lists). The job records the worktree diff as its patch; `jobs show` reports `mode`;
+`jobs apply` confirms that the worktree still holds the reviewed diff and HEAD is still the base, and changes no
+file. [Shell mode](IMPLEMENT.md#shell-mode-work-in-a-git-worktree-with-commands-macos).
 
 | Command or phase | Output and meaning |
 |---|---|

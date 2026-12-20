@@ -202,6 +202,96 @@ repeat the same explicit `jobs apply` with the reviewed hash. Recovery checks th
 files and refuses a path that has diverged from both. Finish concurrent local editing before applying. Use Git to
 inspect, stage, and commit the resulting working-tree changes.
 
+## Shell mode: work in a git worktree with commands (macOS)
+
+The snapshot mode above stays the default. Shell mode is for tasks that need a shell (run the tests, render and
+look at an output, follow a large import tree) and is a deliberate trust change: AGY gets its command tool and runs
+programs on the host, inside a Seatbelt policy, with network access for its provider.
+
+```sh
+git worktree add ../project-task -b task          # a clean linked worktree; never the main checkout
+agy-bridge jobs start --dry-run --worktree "$PWD/../project-task" --shell -- 'Fix the parser bug and run its tests.'
+agy-bridge jobs start --worktree "$PWD/../project-task" --shell \
+  --profile "$HOME/agy-implementation-profile" -- 'Fix the parser bug and run its tests.'
+```
+
+- **Where it works.** AGY's working directory is the worktree itself (no copy, no file or size limits). The
+  worktree must be a clean linked worktree (`git worktree add`): no staged, unstaged or untracked changes, so the
+  job's diff holds only the agent's work. The main checkout is refused. The local Git configuration may not carry
+  credentials in a remote URL, an `http.*.extraheader` or a `filter.*` driver (the export would run it on
+  agent-written files).
+- **What AGY may do.** Edit files and run commands. Its session settings allow the `command` tool and still deny
+  URL tools, MCP and `unsandboxed`. `--file`, `--glob`, `--check` and `--gemini-api-key` are refused in shell mode
+  (commands would see an API key; use a signed-in profile). `--write-dir` still limits where changes may be; the
+  default is the whole worktree.
+- **The result.** After the turn the bridge records the worktree's diff against the base commit (tracked and new
+  files, `.gitignore` respected, binary-safe) through a private temporary index, so the worktree's index, branch and
+  files are never touched by the bridge. The diff is checked like a snapshot patch (agent customization paths,
+  symbolic links, nested repositories, terminal controls and invisible Unicode, key-shaped strings) and saved as
+  `patch-<sha256>.diff`. `jobs patch` shows it. The changed files are already in the worktree: `jobs apply <id>
+  --sha256 <hash>` only confirms that the worktree still holds exactly the reviewed diff and marks the job
+  `applied`; you commit in the worktree yourself. Run the task's checks there before you commit.
+- **Platform.** macOS with `/usr/bin/sandbox-exec` only; Linux refuses shell mode for now. Do not pass AGY's own
+  `--sandbox` flag: a nested `sandbox-exec` is denied by the policy.
+
+### The shell sandbox
+
+The policy is default-deny, like the snapshot agent policy ([threat model](THREAT_MODEL.md#shell-mode---worktree---shell)):
+
+- **Writes** only inside the worktree, the dedicated profile (its `tmp/` is `TMPDIR`) and `/dev/null` and terminals.
+  Even there, writes to any `.git` entry and to the agent customization paths listed above are denied.
+- **Reads** of the worktree, the profile, the worktree's Git directories (read-only, so `git status`, `git diff` and
+  `git log` work and `git add`, `commit` or `stash` fail), the operating system libraries, the toolchain and the
+  configured read-only paths. Nothing else in your home folder is readable.
+- **Programs**: the operating system tools (`/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`, `/usr/libexec`), the system Git
+  (Command Line Tools or Xcode), the programs in the worktree and in the configured read-only paths, and the
+  configured toolchain. Denied even there: `security`, `ssh`, `scp`, `sftp`, `ssh-add`, `ssh-agent`, `osascript`,
+  `open`, `sudo`, `su`, `launchctl`, `sandbox-exec`, every `git-credential-*` helper and `git-remote-http(s)`.
+- **Always denied** (after every allowance): `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.gemini`, `~/.config`, `~/.claude`,
+  `~/.codex`, `~/.docker`, `~/.kube`, `~/.netrc`, `~/.npmrc`, `~/.pypirc`, `~/.gitconfig`, `~/.git-credentials`,
+  shell histories, `~/.agy-bridge`, `~/Library/Keychains`, cookies, mail, messages and app containers; anywhere,
+  files named `.env*` or `*.env`, `npmrc`, `id_rsa*`/`id_ed25519*`-style keys, and under `/Users`, temp folders and
+  volumes `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.p8` and keychains; Unix sockets of the login session
+  (`/private/tmp/com.apple.launchd.*`, where ssh-agent listens) and under the home folders (except inside the
+  worktree and the profile).
+- **Environment**: `HOME` is the profile; `PATH` is the configured toolchains' `bin` folders, then the system
+  tools; Git runs with no system or global configuration, no prompts and no optional locks.
+
+### Configure the toolchain
+
+By default the shell can run only the operating system tools and the system Git. Everything else, such as a
+language runtime or a project's virtual environment, is configuration held by the owner in
+`~/.agy-bridge/shell.json` (mode 0600, outside every repository), never in the repository: a repository is
+untrusted input to a shell-mode agent, so a file inside it must not widen the sandbox. The repository's
+`.agy-bridge.json` can still only add deny rules.
+
+```json
+{
+  "toolchain": ["/opt/runtimes/node-22"],
+  "read_only": [],
+  "repositories": {
+    "/Users/me/src/example-project": {
+      "toolchain": ["/Users/me/src/example-project/.venv"],
+      "read_only": ["/Users/me/src/example-project/node_modules"]
+    }
+  }
+}
+```
+
+- `toolchain` entries are folders whose programs the shell may read and run. A program path names its folder, and
+  a `bin` folder names the installation above it (so `/opt/runtimes/node-22/bin/node` allows
+  `/opt/runtimes/node-22`, including its `lib/`); that folder's `bin` comes first on `PATH`. A virtual environment
+  also allows the interpreter installation its `bin/python` resolves to.
+- `read_only` entries are extra paths the shell may read (and run programs from), for example dependencies a linked
+  worktree reaches through a symbolic link into the main checkout.
+- `repositories` keys are main checkouts; their entries apply to every linked worktree of that repository.
+- `--toolchain PATH` and `--read-only PATH` add entries for one job.
+- Refused entries: `/`, a home folder or any folder above it, the profile or a folder above it, the bridge's own
+  `~/.agy-bridge`, anything inside a private home folder listed above, and any path with a `.env*` component.
+
+`jobs start --dry-run --worktree ... --shell` prints the plan (`toolchain`, `read_only` and the validated
+`sandbox_toolchain`/`sandbox_read_only` lists) without starting anything.
+
 ## Remote execution options
 
 Run `agy-bridge` from a Linux or macOS host you can reach via SSH if you need a job to continue after disconnecting your

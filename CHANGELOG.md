@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Add shell mode on macOS: `jobs start --worktree <path> --shell` runs AGY with its command tool in a clean linked
+  git worktree under a default-deny Seatbelt policy (writes only to the worktree and profile; secret files, private
+  home folders, Keychains, credential helpers, Git HTTPS/SSH transports and session sockets denied). The toolchain
+  beyond the OS tools and system Git is owner configuration (`~/.agy-bridge/shell.json`, `--toolchain`,
+  `--read-only`). The worktree diff is recorded as the job patch; `jobs apply` only confirms it. Snapshot mode is
+  unchanged and remains the default.
+
 - Honor exact owner-held R5 exceptions when `implement-apply` scans resulting files,
   using the job's source repository identity. Changed or additional unlisted matches
   and revoked authorizations remain refused before publication.

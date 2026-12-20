@@ -207,6 +207,24 @@ or `shasum -a 256 <file>` on macOS) and compare the hash with `patch_sha256` fro
 `jobs show <id>`). Then pass that hash to `"<skill>/scripts/agy-bridge" implement-apply <id> --sha256 <reviewed hash>`,
 which verifies the hash and the original files and writes the reviewed changes to the working tree.
 
+### Shell mode (`--worktree --shell`, macOS)
+
+Use shell mode only when the user asks for it or approves it for a task that needs commands (running tests,
+rendering, a large import tree). AGY then works directly in a clean linked git worktree, may run programs there
+under a Seatbelt policy, and keeps the host network for its provider. Tell the user the risk before launch: anything
+the shell can read (the worktree, its Git history, configured read-only paths, the profile's sign-in) can leave the
+machine. Denied regardless: writes outside the worktree and profile, `.env*`/`*.env` files and private keys,
+`~/.ssh`, `~/.config`, `~/.aws`, `~/.codex`, Keychains and other private home data, Git credential helpers and
+HTTPS/SSH transports, ssh-agent sockets. Programs beyond the OS tools and system Git come only from the owner's
+`~/.agy-bridge/shell.json` or `--toolchain`; never add entries on the user's behalf.
+
+1. Preview: `"<skill>/scripts/agy-bridge" jobs start --dry-run --worktree "<absolute worktree>" --shell -- "<task>"`.
+2. Confirm with the user (plan, toolchain and the risk above), then submit with `--profile "<dedicated Antigravity home>"`
+   added. `--file`, `--glob`, `--check` and `--gemini-api-key` are refused in this mode.
+3. Review `jobs patch <id> --raw`, run the task's checks in the worktree yourself, and only then
+   `jobs apply <id> --sha256 <reviewed hash>`: in shell mode it only confirms the worktree still holds the reviewed
+   diff. The user (or you, when asked) commits in the worktree. Details: [shell mode](references/IMPLEMENT.md#shell-mode-work-in-a-git-worktree-with-commands-macos).
+
 ## jobs
 
 Run `"<skill>/scripts/agy-bridge" jobs list` with the requested options (`--active`, `-C PATH`, `--queue-dir PATH`,
