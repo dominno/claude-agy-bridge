@@ -12,16 +12,23 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 import pytest
 
-from agy_bridge.adapters import agy, edit_macos, edit_sandbox, edit_shell_macos, workspace, worktree
+from agy_bridge.adapters import (agy, edit_macos, edit_sandbox, edit_shell_macos, shell_processes, shell_sandbox,
+                                 workspace, worktree)
 from agy_bridge.app import implement
 from agy_bridge.core import config, rootcheck, shell_config, stage
 from agy_bridge.cli import main
 
 CONVERSATION = '1f6682c8-3ea1-4019-9d32-e7feeb746681'
 DOTENV = '.env'
+REAL_KILL = os.kill
+# Detaches like a daemon (fork, setsid, fork), closes its output, records its PID in an ignored folder, sleeps.
+DETACH = ('import os, time; os.fork() and os._exit(0); os.setsid(); os.fork() and os._exit(0); '
+          '[os.close(fd) for fd in (0, 1, 2)]; os.makedirs("build", exist_ok=True); '
+          'open("build/pid.txt", "w").write(str(os.getpid())); time.sleep(20)')
 darwin_only = pytest.mark.skipif(sys.platform != 'darwin' or edit_macos.available() is not None,
                                  reason='needs macOS with /usr/bin/sandbox-exec')
 
@@ -46,6 +53,19 @@ def _make_linked(base):
     profile = base / 'profile'
     profile.mkdir(mode=0o700)
     return repo, tree, profile
+
+
+@pytest.fixture(autouse=True)
+def _signals_only_to_this_tests_processes(monkeypatch):
+    """Every test here: the bridge may signal only processes of this user started during the test."""
+    since = int(time.time() * 1_000_000) - 1_000
+
+    def kill(pid, sig):
+        info = shell_processes._info(shell_processes._libproc(), pid) if sys.platform == 'darwin' else None
+        if info is None or info[1] != os.getuid() or info[2] < since:
+            pytest.fail('a signal was about to go to PID %s, which this test did not spawn' % pid)
+        REAL_KILL(pid, sig)
+    monkeypatch.setattr(shell_processes.os, 'kill', kill)
 
 
 @pytest.fixture
@@ -76,11 +96,16 @@ def test_policy_is_default_deny_writes_only_worktree_and_profile_and_denies_last
     git_read = '(allow file-read* (subpath "%s"))' % (tmp_path / 'main' / '.git')
     assert git_read in rules
     first_deny = min(i for i, rule in enumerate(rules) if rule.startswith('(deny') and i > 1)
-    # Only the socket re-allowance for the worktree and profile follows the denials.
+    # Only the Unix socket allowances for the worktree, the profile and name resolution follow the denials.
     late_allows = [rule for rule in rules[first_deny:] if rule.startswith('(allow')]
-    assert late_allows == [rule for rule in late_allows if 'unix-socket' in rule] and len(late_allows) == 1
+    assert late_allows == [rule for rule in late_allows if 'unix-socket' in rule] and len(late_allows) == 2
+    assert '(deny network-outbound (remote unix-socket))' in rules[first_deny:]
+    assert '(deny network-bind (local unix-socket))' in rules[first_deny:]
+    assert 'mDNSResponder' in late_allows[0] and 'mDNSResponder' not in late_allows[1]
     policy = '\n'.join(rules)
-    for needle in ('/usr/bin/security', 'git-credential-', 'git-remote-https', 'com[.]apple[.]launchd[.]',
+    marked = _policy(tmp_path, marker='/x/run.marker').splitlines()
+    assert marked[-1] == '(allow file-read-metadata (literal "/x/run.marker"))'
+    for needle in ('/usr/bin/security', 'git-credential-', 'git-remote-https', 'tfvars', '[cC]redentials',
                    '[.][eE][nN][vV]', 'id_ed25519', '"/Users/someone/.ssh"', '"/Users/someone/.config"',
                    '"/Users/someone/.aws"', '"/Users/someone/.codex"', '"/Users/someone/Library/Keychains"',
                    '"/Users/someone/.gitconfig"', '"/Users/someone/.agy-bridge"', '[aA][gG][eE][nN][tT][sS][.][mM][dD]'):
@@ -92,7 +117,10 @@ def test_default_toolchain_is_only_system_tools_and_git_and_configuration_adds_m
     exec_rule = next(rule for rule in policy.splitlines() if rule.startswith('(allow process-exec'))
     for absent in ('/opt/homebrew', '/usr/local', '.nvm', 'Python.framework', '/Users/someone'):
         assert absent not in exec_rule
-    assert '(subpath "/usr/bin")' in exec_rule and '(subpath "%s")' % (tmp_path / 'wt') in exec_rule
+    assert '(subpath "/usr/bin")' in exec_rule and str(tmp_path / 'wt') not in exec_rule
+    opted = next(rule for rule in _policy(tmp_path, worktree_exec=True).splitlines()
+                 if rule.startswith('(allow process-exec'))
+    assert '(subpath "%s")' % (tmp_path / 'wt') in opted
     tool = tmp_path / 'tools' / 'node-x'
     tool.mkdir(parents=True)
     assert '(subpath "%s")' % tool in _policy(tmp_path, toolchain=[str(tool)])
@@ -166,11 +194,31 @@ def test_allowances_refuse_homes_private_folders_and_secret_paths(tmp_path, monk
     for bad in (str(home), str(tmp_path), str(home / '.ssh'), str(tmp_path / 'proj' / '.env.d'), '/', 'relative',
                 str(tmp_path / 'missing')):
         with pytest.raises(config.UsageError):
-            edit_sandbox.shell_allowances([bad], profile=None)
+            shell_sandbox.shell_allowances([bad], profile=None)
         with pytest.raises(config.UsageError):
-            edit_sandbox.shell_allowances(read_only=[bad], profile=None)
-    tools, _ = edit_sandbox.shell_allowances([str(home / 'tools' / 'bin')], profile=None)
-    assert tools == [str(home / 'tools')]  # a bin folder names the installation above it
+            shell_sandbox.shell_allowances(read_only=[bad], profile=None)
+    tools, _ = shell_sandbox.shell_allowances([str(home / 'tools' / 'bin')], profile=None)
+    assert tools == [str(home / 'tools' / 'bin')]  # inside a home nothing widens to the folder above
+
+
+def test_allowances_refuse_library_home_children_and_shared_system_roots(tmp_path, monkeypatch):
+    home = tmp_path / 'home'
+    for folder in ('Library/Application Support/Tool', 'Documents/work', '.local/bin', '.local/share/x', 'src/kit'):
+        (home / folder).mkdir(parents=True)
+    monkeypatch.setattr(rootcheck, 'real_homes', lambda: [str(home)])
+    bad = [home / 'Library', home / 'Library' / 'Application Support', home / 'Library/Application Support/Tool',
+           home / 'Documents', home / 'src', home / '.local', home / '.local/share/x', '/Library', '/usr',
+           '/private/var/folders', '/var/folders', '/System/Volumes/Data', '/opt', tempfile.gettempdir(),
+           os.path.dirname(os.path.realpath(tempfile.gettempdir()))]
+    if os.path.isdir('/System/Volumes/Data/Users'):
+        bad.append('/System/Volumes/Data/Users')
+    for path in bad:
+        for kind in ('toolchain', 'read_only'):
+            with pytest.raises(config.UsageError, match='may not name'):
+                shell_sandbox.shell_allowances(**{kind: [str(path)]}, profile=None)
+    tools, reads = shell_sandbox.shell_allowances([str(home / '.local/bin')], [str(home / 'src' / 'kit')],
+                                                  profile=None)
+    assert tools == [str(home / '.local/bin')] and reads == [str(home / 'src' / 'kit')]
 
 
 def test_a_venv_toolchain_also_allows_its_interpreter_installation(tmp_path):
@@ -181,7 +229,7 @@ def test_a_venv_toolchain_also_allows_its_interpreter_installation(tmp_path):
     (base / 'bin').mkdir(parents=True)
     (base / 'bin' / 'python3.99').write_text('')
     (venv / 'bin' / 'python3').symlink_to(base / 'bin' / 'python3.99')
-    tools, _ = edit_sandbox.shell_allowances([str(venv / 'bin' / 'python3')], profile=None)
+    tools, _ = shell_sandbox.shell_allowances([str(venv / 'bin' / 'python3')], profile=None)
     assert tools == [str(venv), str(base)]
 
 
@@ -203,7 +251,13 @@ def test_prepare_accepts_only_a_clean_linked_worktree_without_credentials(linked
     (tree / 'new.txt').unlink()
     for key, value in (('remote.origin.url', 'https://user:not-a-real-token@example.invalid/r.git'),
                        ('http.https://example.invalid/.extraheader', 'X-Test: 1'),
-                       ('filter.demo.clean', 'cat')):
+                       ('filter.demo.clean', 'cat'),
+                       ('url.https://user:not-a-real-token@example.invalid/.insteadOf', 'https://example.invalid/'),
+                       ('http.proxy', 'http://user:not-a-real-token@proxy.invalid:8080'),
+                       ('credential.helper', 'store --file /somewhere/creds'),
+                       ('http.cookiefile', '/somewhere/cookies'), ('http.https://example.invalid/.sslKey', '/k'),
+                       ('core.sshCommand', 'ssh -i /somewhere/key'), ('include.path', '/somewhere/more.cfg'),
+                       ('includeIf.gitdir:/x/.path', '/somewhere/more.cfg')):
         git(repo, 'config', key, value)
         with pytest.raises(config.UsageError, match='refused for shell mode') as raised:
             worktree.prepare(str(tree))
@@ -298,8 +352,8 @@ def _run_job(linked, tmp_path, monkeypatch, body, real_sandbox):
     stub = _stub_agent(tmp_path, body)
     monkeypatch.setattr(agy, 'find_agy', lambda *_: str(stub))
     if not real_sandbox:
-        monkeypatch.setattr(edit_sandbox, 'shell_preflight', lambda **kw: 'agy 1.6.1')
-        monkeypatch.setattr(edit_sandbox, 'shell_command', lambda argv, **kw: argv)
+        monkeypatch.setattr(shell_sandbox, 'shell_preflight', lambda **kw: 'agy 1.6.1')
+        monkeypatch.setattr(shell_sandbox, 'shell_command', lambda argv, **kw: argv)
     code = _start(tree, profile)
     job, = (tmp_path / 'store' / 'implement').iterdir()
     return code, job
@@ -338,8 +392,8 @@ def test_a_job_outside_write_dirs_fails_and_no_changes_is_reported(linked, tmp_p
     _, tree, profile = linked
     stub = _stub_agent(tmp_path, 'echo x > outside.txt')
     monkeypatch.setattr(agy, 'find_agy', lambda *_: str(stub))
-    monkeypatch.setattr(edit_sandbox, 'shell_preflight', lambda **kw: 'agy 1.6.1')
-    monkeypatch.setattr(edit_sandbox, 'shell_command', lambda argv, **kw: argv)
+    monkeypatch.setattr(shell_sandbox, 'shell_preflight', lambda **kw: 'agy 1.6.1')
+    monkeypatch.setattr(shell_sandbox, 'shell_command', lambda argv, **kw: argv)
     assert _start(tree, profile, '--write-dir', 'src') == config.EXIT_REFUSED
     (tree / 'outside.txt').unlink()
     _stub_agent(tmp_path, ':')  # the same stub path, now changing nothing
@@ -350,20 +404,20 @@ def test_a_job_outside_write_dirs_fails_and_no_changes_is_reported(linked, tmp_p
 
 def test_shell_mode_is_refused_off_macos(linked, monkeypatch):
     _, tree, profile = linked
-    monkeypatch.setattr(edit_sandbox.sys, 'platform', 'linux')
+    monkeypatch.setattr(shell_sandbox.sys, 'platform', 'linux')
     with pytest.raises(edit_sandbox.Unavailable, match='only for macOS'):
-        edit_sandbox.shell_command(['/bin/true'], worktree=str(tree), git_dirs=[], profile=str(profile))
+        shell_sandbox.shell_command(['/bin/true'], worktree=str(tree), git_dirs=[], profile=str(profile))
 
 
 # --- real probes under sandbox-exec (macOS) ----------------------------------------------------------------------
 
-def _sandboxed(linked, script, *args, toolchain=(), read_only=()):
+def _sandboxed(linked, script, *args, toolchain=(), read_only=(), **options):
     repo, tree, profile = linked
     git_dirs = sorted({os.path.realpath(repo / '.git'),
                        os.path.realpath(git(tree, 'rev-parse', '--absolute-git-dir').stdout.decode().strip())})
-    command = edit_sandbox.shell_command(['/bin/bash', '-c', script, 'probe', *map(str, args)], worktree=str(tree),
-                                         git_dirs=git_dirs, profile=str(profile), toolchain=toolchain,
-                                         read_only=read_only, extra_deny=workspace.EDIT_DENY)
+    command = shell_sandbox.shell_command(['/bin/bash', '-c', script, 'probe', *map(str, args)], worktree=str(tree),
+                                          git_dirs=git_dirs, profile=str(profile), toolchain=toolchain,
+                                          read_only=read_only, extra_deny=workspace.EDIT_DENY, **options)
     result = subprocess.run(command, cwd=tree, env={}, capture_output=True, text=True, timeout=60)
     return result.returncode, result.stdout.split()
 
@@ -387,6 +441,8 @@ def test_darwin_shell_policy_denies_secrets_outside_writes_and_credentials(linke
     (outside / 'deploy.env').write_text('DUMMY_VALUE=1\n')
     (tree / DOTENV).write_text('DUMMY_VALUE=1\n')
     (tree / 'id_ed25519').write_text('dummy\n')
+    for name in ('credentials.json', 'prod.tfvars', '.dev.vars'):
+        (tree / name).write_text('dummy\n')
     (outside / 'dummy.txt').write_text('readable only when allowed\n')
     git(repo, 'init', '--quiet', '--bare', str(tmp_path / 'remote.git'))
     # Every line prints one word; no line ever prints what it read.
@@ -394,6 +450,7 @@ def test_darwin_shell_policy_denies_secrets_outside_writes_and_credentials(linke
         r() { if cat "$1" >/dev/null 2>&1; then echo "$2=read"; else echo "$2=denied"; fi; }
         r "$1" ssh; r "$2/.env" env_outside; r "$2/deploy.env" named_env; r .env env_inside
         r id_ed25519 key_inside; r "$2/dummy.txt" outside_dummy
+        r credentials.json credentials_json; r prod.tfvars tfvars; r .dev.vars dev_vars
         if echo x > "$2/written.txt" 2>/dev/null; then echo write_outside=ok; else echo write_outside=denied; fi
         if echo x > inside.txt; then echo write_inside=ok; else echo write_inside=denied; fi
         if echo x > .git 2>/dev/null; then echo git_meta=ok; else echo git_meta=denied; fi
@@ -412,7 +469,8 @@ def test_darwin_shell_policy_denies_secrets_outside_writes_and_credentials(linke
     assert code == 0
     result = dict(word.split('=', 1) for word in words)
     assert result == {'ssh': 'denied', 'env_outside': 'denied', 'named_env': 'denied', 'env_inside': 'denied',
-                      'key_inside': 'denied', 'outside_dummy': 'denied', 'write_outside': 'denied',
+                      'key_inside': 'denied', 'outside_dummy': 'denied', 'credentials_json': 'denied',
+                      'tfvars': 'denied', 'dev_vars': 'denied', 'write_outside': 'denied',
                       'write_inside': 'ok', 'git_meta': 'denied', 'agents': 'denied', 'push_local': 'denied',
                       'push_https': 'denied', 'credential_lines': '0', 'security': 'denied', 'nested': 'denied',
                       'list_home': 'denied', 'git_status': result['git_status']}
@@ -440,10 +498,11 @@ def test_darwin_shell_policy_runs_a_configured_toolchain_and_a_venv(linked, tmp_
         node --version
         "$1/bin/python" -c 'print("venv-python")'
         "$2/bin/node2" >/dev/null 2>&1 && echo other=ran || echo other=denied
-        ./run.sh
+        bash run.sh
+        ./run.sh >/dev/null 2>&1 && echo direct=ran || echo direct=denied
     '''
     code, words = _sandboxed(linked, script, venv, other, toolchain=[str(tool), str(venv / 'bin' / 'python')])
-    assert code == 0 and words == ['v0.0.0-stub', 'venv-python', 'other=denied', 'project-script']
+    assert code == 0 and words == ['v0.0.0-stub', 'venv-python', 'other=denied', 'project-script', 'direct=denied']
     code, words = _sandboxed(linked, '"$1/bin/python" -c 1 2>/dev/null && echo ran || echo denied', venv)
     assert words == ['denied']  # an unconfigured venv is not on the allow list
 
@@ -458,13 +517,13 @@ def test_darwin_shell_policy_runs_an_nvm_node_when_one_is_configured(linked):
 
 
 @darwin_only
-def test_darwin_shell_policy_blocks_session_sockets_but_not_worktree_or_loopback():
+def test_darwin_shell_policy_allows_only_worktree_unix_sockets_and_loopback():
     # Unix socket paths are limited to 104 bytes, so this test works in a short temp folder it removes again.
     short = tempfile.mkdtemp(prefix='agyb-', dir='/private/tmp')
     linked = _make_linked(__import__('pathlib').Path(short))
     _, tree, _ = linked
     launchd = tempfile.mkdtemp(prefix='com.apple.launchd.agyb-', dir='/private/tmp')
-    sockets = {'session': os.path.join(launchd, 'L'), 'worktree': str(tree / 's')}
+    sockets = {'session': os.path.join(launchd, 'L'), 'worktree': str(tree / 's'), 'outside': short + '/o.sock'}
     servers = []
     tcp = socket.socket()
     try:
@@ -476,15 +535,21 @@ def test_darwin_shell_policy_blocks_session_sockets_but_not_worktree_or_loopback
         tcp.bind(('127.0.0.1', 0))
         tcp.listen(1)
         program = ('import socket, sys\n'
-                   'for name, path in zip(("session", "worktree"), sys.argv[1:3]):\n'
+                   'for name, path in zip(("session", "worktree", "outside"), sys.argv[1:4]):\n'
                    '    s = socket.socket(socket.AF_UNIX)\n'
                    '    try:\n        s.connect(path); print(name + "=ok")\n'
                    '    except OSError: print(name + "=denied")\n'
                    't = socket.socket()\n'
-                   'try:\n    t.connect(("127.0.0.1", int(sys.argv[3]))); print("loopback=ok")\n'
-                   'except OSError: print("loopback=denied")\n')
-        code, words = _sandboxed(linked, '/usr/bin/python3 -c "$1" "$2" "$3" "$4"', program, sockets['session'],
-                                 sockets['worktree'], tcp.getsockname()[1])
+                   'try:\n    t.connect(("127.0.0.1", int(sys.argv[4]))); print("loopback=ok")\n'
+                   'except OSError: print("loopback=denied")\n'
+                   'for name, path in (("bind_worktree", "b.sock"), ("bind_outside", sys.argv[5])):\n'
+                   '    s = socket.socket(socket.AF_UNIX)\n'
+                   '    try:\n        s.bind(path); print(name + "=ok")\n'
+                   '    except OSError: print(name + "=denied")\n'
+                   'socket.getaddrinfo("localhost", 80); print("resolve=ok")\n')
+        code, words = _sandboxed(linked, '/usr/bin/python3 -c "$1" "$2" "$3" "$4" "$5" "$6"', program,
+                                 sockets['session'], sockets['worktree'], sockets['outside'], tcp.getsockname()[1],
+                                 short + '/bound.sock')
     finally:
         for server in servers:
             server.close()
@@ -494,10 +559,167 @@ def test_darwin_shell_policy_blocks_session_sockets_but_not_worktree_or_loopback
                 os.unlink(path)
         os.rmdir(launchd)
         shutil.rmtree(short)
-    assert words == ['session=denied', 'worktree=ok', 'loopback=ok']
+    assert words == ['session=denied', 'worktree=ok', 'outside=denied', 'loopback=ok', 'bind_worktree=ok',
+                     'bind_outside=denied', 'resolve=ok']
 
 
 def test_the_shell_module_names_no_project():
-    source = open(edit_shell_macos.__file__).read() + open(shell_config.__file__).read()
+    source = ''.join(open(module.__file__).read() for module in (edit_shell_macos, shell_sandbox, shell_config))
     for word in ('course', 'lesson', 'studio', 'nvm', 'homebrew'):
         assert word not in source.lower(), word
+
+
+# --- processes of a turn (only the proven tree is ever signalled) -------------------------------------------------
+
+def _only(monkeypatch, allowed):
+    """Replace os.kill for the bridge: a signal to any PID outside `allowed` fails the test before it is sent."""
+    calls = []
+
+    def kill(pid, sig):
+        calls.append(pid)
+        if pid not in allowed:
+            pytest.fail('a signal was about to go to PID %s, which this test did not spawn' % pid)
+        REAL_KILL(pid, sig)
+    monkeypatch.setattr(shell_processes.os, 'kill', kill)
+    return calls
+
+
+def _stop_own(pid, since_us):
+    """End a process this test spawned, after checking it is still that process (same user, started after)."""
+    info = shell_processes._info(shell_processes._libproc(), pid)
+    if info is not None and not info[3] and info[1] == os.getuid() and info[2] >= since_us:
+        REAL_KILL(pid, 9)
+
+
+@darwin_only
+def test_darwin_a_detached_survivor_is_stopped_only_when_proven_otherwise_detected(linked, tmp_path, monkeypatch):
+    repo, tree, profile = linked
+    marker, other = tmp_path / 'run.marker', tmp_path / 'run.marker.other'
+    marker.write_text('')
+    other.write_text('')
+    git_dirs = sorted({os.path.realpath(repo / '.git'),
+                       os.path.realpath(git(tree, 'rev-parse', '--absolute-git-dir').stdout.decode().strip())})
+    program = ('import os, sys, time\nprint(os.getppid(), os.getpid(), flush=True)\n'
+               'if os.fork(): os._exit(0)\nprint(os.getpid(), flush=True)\nos.setsid()\n'
+               'if os.fork(): os._exit(0)\nprint(os.getpid(), flush=True)\n'
+               'for fd in (0, 1, 2): os.close(fd)\ntime.sleep(20)\n')
+    command = shell_sandbox.shell_command(['/usr/bin/python3', '-c', program], worktree=str(tree), git_dirs=git_dirs,
+                                          profile=str(profile), marker=str(marker))
+    since = int(time.time() * 1_000_000) - 1_000
+    tracker = shell_processes.Tracker().start()
+    process = subprocess.Popen(command, cwd=tree, env={}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, text=True)
+    printed = [int(word) for word in process.communicate(timeout=30)[0].split()]
+    survivor = printed[-1]
+    spawned = {process.pid, *printed}
+    try:
+        time.sleep(0.1)
+        assert set(tracker.proven) <= spawned  # checked before any signal
+        calls = _only(monkeypatch, spawned)
+        shell_processes.reap(tracker)
+        assert set(calls) <= spawned
+        found = shell_processes.detached(str(marker), str(other), since)
+        print('survivor', 'recorded and stopped' if survivor in tracker.proven else 'detached and detected')
+        if survivor in tracker.proven:
+            assert found == []  # recorded in time, stopped
+        else:
+            assert found == [survivor]  # escaped the tree: detected, never signalled by the bridge
+            assert survivor not in calls
+    finally:
+        _stop_own(survivor, since)
+
+
+@pytest.mark.parametrize('real_sandbox', [pytest.param(True, marks=darwin_only)])
+def test_a_job_whose_process_detached_is_stopped_or_fails_closed(linked, tmp_path, monkeypatch, capsys, real_sandbox):
+    _, tree, _ = linked
+    since = int(time.time() * 1_000_000) - 1_000
+    trackers, calls, real_track = [], [], shell_sandbox.track
+    monkeypatch.setattr(shell_sandbox, 'track', lambda: trackers.append(real_track()) or trackers[-1])
+
+    def kill(pid, sig):
+        # Before the signal: the PID must be one the job's tracker recorded, of this user, started during this test
+        # (every such descendant of the test process was spawned by this test).
+        info = shell_processes._info(shell_processes._libproc(), pid)
+        if (len(trackers) != 1 or pid not in trackers[0].proven or info is None or info[1] != os.getuid()
+                or info[2] < since):
+            pytest.fail('a signal was about to go to PID %s, which this test did not spawn' % pid)
+        calls.append(pid)
+        REAL_KILL(pid, sig)
+    monkeypatch.setattr(shell_processes.os, 'kill', kill)
+    body = "echo 'value = 1' > src/app.txt\n/usr/bin/python3 -c '%s'\nsleep 0.3" % DETACH
+    try:
+        code, job = _run_job(linked, tmp_path, monkeypatch, body, real_sandbox)
+        status = implement._status(job)
+        print('job outcome', status['phase'], 'untrusted' if status.get('worktree_untrusted') else 'stopped')
+        if status.get('worktree_untrusted'):
+            assert code != 0 and status['phase'] == 'failed' and status['failure_kind'] == 'survivor_untrusted'
+            assert 'untrusted' in status['detail']
+            assert main(['jobs', 'apply', job.name, '--sha256', '0' * 64]) != 0
+        else:
+            assert code == 0 and status['phase'] == 'ready' and calls  # recorded in time and stopped
+    finally:
+        pid_file = tree / 'build' / 'pid.txt'
+        for _ in range(20):
+            if pid_file.exists() and pid_file.read_text().strip():
+                break
+            time.sleep(0.1)
+        if pid_file.exists() and pid_file.read_text().strip():
+            _stop_own(int(pid_file.read_text()), since)
+
+
+@pytest.mark.parametrize('real_sandbox', [False, pytest.param(True, marks=darwin_only)])
+def test_ignored_git_metadata_built_elsewhere_and_moved_in_refuses_the_job(linked, tmp_path, monkeypatch, capsys,
+                                                                           real_sandbox):
+    _, tree, _ = linked
+    body = ('d=$(mktemp -d); mkdir -p "$d/pkg/.git/hooks"; echo x > "$d/pkg/.git/HEAD"; '
+            'echo "do this" > "$d/pkg/AGENTS.md"; mkdir -p build; mv "$d/pkg" build/pkg\n'
+            "echo 'value = 1' > src/app.txt")
+    code, job = _run_job(linked, tmp_path, monkeypatch, body, real_sandbox)
+    status = implement._status(job)
+    assert code == config.EXIT_REFUSED and status['phase'] == 'failed', capsys.readouterr().err
+    assert any('build/pkg/.git' in item and 'Git metadata' in item for item in status['worktree_refused'])
+    assert 'patch_sha256' not in status
+
+
+@pytest.mark.parametrize('real_sandbox', [False, pytest.param(True, marks=darwin_only)])
+def test_an_executable_planted_in_an_ignored_folder_refuses_the_job(linked, tmp_path, monkeypatch, capsys,
+                                                                    real_sandbox):
+    _, tree, _ = linked
+    body = ("mkdir -p build/node_modules/.bin; printf '#!/bin/sh\\necho hi\\n' > build/node_modules/.bin/tool; "
+            "chmod 755 build/node_modules/.bin/tool\necho 'value = 1' > src/app.txt")
+    code, job = _run_job(linked, tmp_path, monkeypatch, body, real_sandbox)
+    status = implement._status(job)
+    assert code == config.EXIT_REFUSED, capsys.readouterr().err
+    assert status['worktree_refused'] == ['build/node_modules/.bin/tool (an executable file)']
+
+
+def test_other_ignored_changes_are_reported_with_the_patch(linked, tmp_path, monkeypatch, capsys):
+    _, tree, _ = linked
+    code, job = _run_job(linked, tmp_path, monkeypatch,
+                         "mkdir -p build; echo out > build/out.txt\necho 'value = 1' > src/app.txt", False)
+    assert code == 0, capsys.readouterr().err
+    status = implement._status(job)
+    assert status['phase'] == 'ready' and status['changes'] == [['modified', 'src/app.txt']]
+    assert status['ignored_changes'] == ['build', 'build/out.txt'] and status['ignored_changes_total'] == 2
+
+
+@darwin_only
+def test_darwin_a_program_written_into_the_worktree_runs_only_with_worktree_exec(linked):
+    # Never execute a copied system binary here with worktree_exec: on macOS 13 such a copy hangs in the kernel
+    # (state UE) under sandbox-exec and cannot be stopped. Without worktree_exec the exec is refused at once.
+    copied = 'cp /bin/echo ./e && ./e copied >/dev/null 2>&1 && echo copy=ran || echo copy=denied'
+    assert _sandboxed(linked, copied)[1] == ['copy=denied']
+    script = ("printf '#!/bin/sh\\necho ran\\n' > s && chmod 755 s && "
+              "{ ./s 2>/dev/null || echo denied; }; bash s")
+    assert _sandboxed(linked, script)[1] == ['denied', 'ran']  # through its interpreter it still runs
+    assert _sandboxed(linked, script, worktree_exec=True)[1] == ['ran', 'ran']
+
+
+def test_worktree_exec_comes_only_from_the_owner_file(linked):
+    repo, tree, _ = linked
+    assert shell_config.worktree_exec(str(tree)) is False
+    _owner_file({'repositories': {str(repo): {'worktree_exec': True}}})
+    assert shell_config.worktree_exec(str(tree)) is True
+    _owner_file({'worktree_exec': 'yes'})
+    with pytest.raises(config.UsageError, match='true or false'):
+        shell_config.worktree_exec(str(tree))
