@@ -217,9 +217,11 @@ agy-bridge jobs start --worktree "$PWD/../project-task" --shell \
 
 - **Where it works.** AGY's working directory is the worktree itself (no copy, no file or size limits). The
   worktree must be a clean linked worktree (`git worktree add`): no staged, unstaged or untracked changes, so the
-  job's diff holds only the agent's work. The main checkout is refused. The local Git configuration may not carry
-  credentials in a remote URL, an `http.*.extraheader` or a `filter.*` driver (the export would run it on
-  agent-written files).
+  job's diff holds only the agent's work. The main checkout is refused. The shell can read the repository's Git
+  configuration, so it may not carry anything secret or anything that runs a program: user information in any URL
+  (a remote, `url.*.insteadOf`, a proxy), `include.*` or `includeIf.*`, `credential.*`, `http.*.extraHeader`,
+  `http.*.cookieFile`, `http.*.sslKey`/`sslCert`, `core.sshCommand`, `core.askPass` or a `filter.*` driver (the
+  export would run it on agent-written files).
 - **What AGY may do.** Edit files and run commands. Its session settings allow the `command` tool and still deny
   URL tools, MCP and `unsandboxed`. `--file`, `--glob`, `--check` and `--gemini-api-key` are refused in shell mode
   (commands would see an API key; use a signed-in profile). `--write-dir` still limits where changes may be; the
@@ -230,7 +232,28 @@ agy-bridge jobs start --worktree "$PWD/../project-task" --shell \
   symbolic links, nested repositories, terminal controls and invisible Unicode, key-shaped strings) and saved as
   `patch-<sha256>.diff`. `jobs patch` shows it. The changed files are already in the worktree: `jobs apply <id>
   --sha256 <hash>` only confirms that the worktree still holds exactly the reviewed diff and marks the job
-  `applied`; you commit in the worktree yourself. Run the task's checks there before you commit.
+  `applied`; you commit in the worktree yourself.
+- **Run the checks on a fresh checkout of the reviewed diff, never in the agent's worktree.** The agent could leave
+  programs in ignored folders (`node_modules/.bin`, `.venv/bin`, `dist/`) that a check run there would execute
+  outside any sandbox. Make a new worktree at the base commit, `git apply` the reviewed `jobs patch <id> --raw`
+  there, run the checks, and only then `jobs apply` and commit:
+
+  ```sh
+  git worktree add --detach ../check-task <base_commit>
+  agy-bridge jobs patch <id> --raw > /tmp/task.diff && git -C ../check-task apply /tmp/task.diff
+  (cd ../check-task && <the task's checks>)
+  ```
+- **Ignored paths.** The bridge inventories the whole worktree, ignored paths included, before the turn and compares
+  it after the turn. Outside the reviewed diff, any new or changed `.git` entry, agent customization path (also one
+  built elsewhere and moved in), symbolic link, executable or set-ID file fails the job (`worktree_refused` in
+  `jobs show`). Other ignored-path changes (build output, caches) are listed in `ignored_changes` and
+  `ignored_changes_total`; they are not in the patch.
+- **Processes.** During the turn the bridge records the process tree it started (its children and their children,
+  by parent, user and start time). After the turn it stops the recorded processes that still run and fails the job
+  when one cannot be stopped. It never signals a process it has not recorded. A process that left the tree before
+  it was recorded (fork, `setsid`, fork) is found by the turn's own sandbox policy and is not signalled: the job
+  fails closed (`failure_kind: survivor_untrusted`, `worktree_untrusted: true`). Discard that worktree and start
+  again in a fresh one. `jobs apply` repeats the check, and the export, just before it marks the job `applied`.
 - **Platform.** macOS with `/usr/bin/sandbox-exec` only; Linux refuses shell mode for now. Do not pass AGY's own
   `--sandbox` flag: a nested `sandbox-exec` is denied by the policy.
 
@@ -239,21 +262,26 @@ agy-bridge jobs start --worktree "$PWD/../project-task" --shell \
 The policy is default-deny, like the snapshot agent policy ([threat model](THREAT_MODEL.md#shell-mode---worktree---shell)):
 
 - **Writes** only inside the worktree, the dedicated profile (its `tmp/` is `TMPDIR`) and `/dev/null` and terminals.
-  Even there, writes to any `.git` entry and to the agent customization paths listed above are denied.
+  Even there, writes to any `.git` entry and to the agent customization paths listed above are denied (and the
+  ignored-path inventory catches the same names moved in from elsewhere).
 - **Reads** of the worktree, the profile, the worktree's Git directories (read-only, so `git status`, `git diff` and
   `git log` work and `git add`, `commit` or `stash` fail), the operating system libraries, the toolchain and the
   configured read-only paths. Nothing else in your home folder is readable.
 - **Programs**: the operating system tools (`/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`, `/usr/libexec`), the system Git
-  (Command Line Tools or Xcode), the programs in the worktree and in the configured read-only paths, and the
-  configured toolchain. Denied even there: `security`, `ssh`, `scp`, `sftp`, `ssh-add`, `ssh-agent`, `osascript`,
+  (Command Line Tools or Xcode), the configured toolchain and the programs in the configured read-only paths. A
+  program in the worktree or the profile does not run by default (a program the agent writes, or a copy of a system
+  binary); scripts there still run through their interpreter (`bash script.sh`, `node script.js`,
+  `python3 -m pytest`). The owner can allow the worktree with `worktree_exec` (below). Denied even there: `security`, `ssh`, `scp`, `sftp`, `ssh-add`, `ssh-agent`, `osascript`,
   `open`, `sudo`, `su`, `launchctl`, `sandbox-exec`, every `git-credential-*` helper and `git-remote-http(s)`.
 - **Always denied** (after every allowance): `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.gemini`, `~/.config`, `~/.claude`,
   `~/.codex`, `~/.docker`, `~/.kube`, `~/.netrc`, `~/.npmrc`, `~/.pypirc`, `~/.gitconfig`, `~/.git-credentials`,
   shell histories, `~/.agy-bridge`, `~/Library/Keychains`, cookies, mail, messages and app containers; anywhere,
   files named `.env*` or `*.env`, `npmrc`, `id_rsa*`/`id_ed25519*`-style keys, and under `/Users`, temp folders and
-  volumes `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.p8` and keychains; Unix sockets of the login session
-  (`/private/tmp/com.apple.launchd.*`, where ssh-agent listens) and under the home folders (except inside the
-  worktree and the profile).
+  volumes `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.p8` and keychains; anywhere, `credentials*.json`, `*.tfvars`,
+  `*.tfstate*`, `.dev.vars`, `.vault-token` and `.secret`/`.secrets` folders.
+- **Unix sockets**: none by default (ssh-agent and other launchd sockets, databases, editor helpers, Docker). The
+  shell may bind and connect only to sockets inside the worktree and the profile, and connect to name resolution
+  (`/private/var/run/mDNSResponder`). TCP and UDP are not limited (see the threat model).
 - **Environment**: `HOME` is the profile; `PATH` is the configured toolchains' `bin` folders, then the system
   tools; Git runs with no system or global configuration, no prompts and no optional locks.
 
@@ -272,22 +300,35 @@ untrusted input to a shell-mode agent, so a file inside it must not widen the sa
   "repositories": {
     "/Users/me/src/example-project": {
       "toolchain": ["/Users/me/src/example-project/.venv"],
-      "read_only": ["/Users/me/src/example-project/node_modules"]
+      "read_only": ["/Users/me/src/example-project/node_modules"],
+      "worktree_exec": false
     }
   }
 }
 ```
 
-- `toolchain` entries are folders whose programs the shell may read and run. A program path names its folder, and
-  a `bin` folder names the installation above it (so `/opt/runtimes/node-22/bin/node` allows
-  `/opt/runtimes/node-22`, including its `lib/`); that folder's `bin` comes first on `PATH`. A virtual environment
-  also allows the interpreter installation its `bin/python` resolves to.
+- `toolchain` entries are folders whose programs the shell may read and run. A program path names its folder.
+  Outside the home folders a `bin` folder names the installation above it (so `/opt/runtimes/node-22/bin/node`
+  allows `/opt/runtimes/node-22`, including its `lib/`); inside a home nothing widens, so name the installation
+  folder itself (`/Users/me/.nvm/versions/node/v22.11.0`, not its `bin/node`, when its `lib/` is needed). The
+  entry's `bin` comes first on `PATH`. A virtual environment also allows the interpreter installation its
+  `bin/python` resolves to.
 - `read_only` entries are extra paths the shell may read (and run programs from), for example dependencies a linked
   worktree reaches through a symbolic link into the main checkout.
 - `repositories` keys are main checkouts; their entries apply to every linked worktree of that repository.
+- `worktree_exec` (default `false`, top level or per repository) lets the shell run programs from the worktree
+  itself. Keep it off unless a task needs it: on macOS 13 a copied system binary started from a writable folder
+  under `sandbox-exec` can hang in the kernel (state `UE`) and cannot be stopped, and a program the agent wrote
+  runs directly.
 - `--toolchain PATH` and `--read-only PATH` add entries for one job.
-- Refused entries: `/`, a home folder or any folder above it, the profile or a folder above it, the bridge's own
-  `~/.agy-bridge`, anything inside a private home folder listed above, and any path with a `.env*` component.
+- Refused entries: `/`; shared system roots and folders above them (`/Library`, `/System` and everything under
+  `/System/Volumes`, `/Users`, `/Volumes`, `/usr`, `/usr/local`, `/opt`, `/private`, `/private/var`, `/tmp`, ...);
+  the per-user temporary and cache folders under `/private/var/folders` (only a folder inside your temporary folder
+  may be named); a home folder or any folder above it; any folder directly in a home (`~/Documents`, `~/src`,
+  `~/.local`); `~/Library` and everything in it; `~/.cache`, `~/.local/share`, `~/.local/lib` and
+  `~/.local/state`; the profile or a folder above it; the bridge's own `~/.agy-bridge`; anything inside a private
+  home folder listed above; and any path with a `.env*` component. A toolchain or read-only entry that resolves
+  into the worktree is refused.
 
 `jobs start --dry-run --worktree ... --shell` prints the plan (`toolchain`, `read_only` and the validated
 `sandbox_toolchain`/`sandbox_read_only` lists) without starting anything.

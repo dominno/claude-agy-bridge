@@ -8,6 +8,13 @@
   beyond the OS tools and system Git is owner configuration (`~/.agy-bridge/shell.json`, `--toolchain`,
   `--read-only`). The worktree diff is recorded as the job patch; `jobs apply` only confirms it. Snapshot mode is
   unchanged and remains the default.
+  The shell reaches no host Unix socket outside the worktree and profile (name resolution excepted), runs no
+  program written into the worktree unless the owner sets `worktree_exec`, and has common credential file names
+  denied. The whole worktree, ignored paths included, is inventoried around the turn; Git metadata, customization
+  names, links and executables left outside the diff fail the job. Only the turn's recorded process tree is ever
+  signalled; a process that detached from it fails the job closed. Git configurations that could hold or fetch
+  credentials (`include*`, `credential.*`, URL user information anywhere, cookie files, client keys,
+  `core.sshCommand`) are refused.
 
 - Honor exact owner-held R5 exceptions when `implement-apply` scans resulting files,
   using the job's source repository identity. Changed or additional unlisted matches

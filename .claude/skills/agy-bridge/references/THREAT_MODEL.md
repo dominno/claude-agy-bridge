@@ -343,32 +343,46 @@ elsewhere: a prompt injection in the worktree's files, in a tool's output or in 
 
 | Rule | What it guarantees | Where | Main tests |
 |---|---|---|---|
-| S1 | Shell mode runs only on macOS with `sandbox-exec`; Linux and other systems refuse it, with no unconfined fallback | `adapters/edit_sandbox._shell_macos` | `test_shell_mode.py` |
-| S2 | The worktree is a clean linked worktree (never the main checkout) whose local Git configuration names no URL user information, extra HTTP header or filter driver | `adapters/worktree.prepare` | `test_shell_mode.py` |
-| S3 | Default-deny policy: writes only to the worktree, the profile and `/dev` terminals; writes to `.git` entries at any depth and to agent customization paths (case-insensitive) denied; reads only of the OS, the system Git, the worktree, its Git directories (read-only), the profile and owner-configured toolchain/read-only paths | `adapters/edit_shell_macos.shell_policy` | `test_shell_mode.py` (policy text; real probes on darwin) |
-| S4 | Last-wins denials: private home folders and files (`~/.ssh`, `~/.aws`, `~/.config`, `~/.codex`, `~/.gnupg`, `~/.gemini`, `~/.claude`, `~/.gitconfig`, `~/.git-credentials`, `~/.netrc`, `~/.npmrc`, `~/.agy-bridge`, `~/Library/Keychains`, ...), secret-shaped files anywhere (`.env*`, `*.env`, `npmrc`, SSH key names) and key files under homes, temp and volumes; `mach-lookup` only of the logger and `trustd` (no Keychain) | `adapters/edit_shell_macos` | `test_shell_mode.py` |
-| S5 | No push credentials in reach: `git-credential-*`, `git-remote-http(s)`, `ssh`, `security` and other credential or session tools cannot run; the Git directories are read-only; the ssh-agent and other launchd sockets and Unix sockets under the home folders cannot be connected to | `adapters/edit_shell_macos` | `test_shell_mode.py` (push, credential fill and socket probes) |
-| S6 | The toolchain beyond the OS tools and system Git is owner configuration (`~/.agy-bridge/shell.json`, 0600, outside every repository, or `--toolchain`/`--read-only`); a repository file cannot widen it; entries that are a home, a folder above a home or the profile, a private home folder or a `.env*` path are refused | `core/shell_config.py`, `adapters/edit_sandbox._allowance` | `test_shell_mode.py` |
+| S1 | Shell mode runs only on macOS with `sandbox-exec`; Linux and other systems refuse it, with no unconfined fallback | `adapters/shell_sandbox._shell_macos` | `test_shell_mode.py` |
+| S2 | The worktree is a clean linked worktree (never the main checkout) whose local Git configuration (readable by the shell) holds no URL user information in any key or value, no `include.*`/`includeIf.*`, `credential.*`, HTTP extra header, cookie file, client key or certificate, `core.sshCommand`, `core.askPass` or filter driver; a refused key is reported without its user information | `adapters/worktree.prepare` | `test_shell_mode.py` |
+| S3 | Default-deny policy: writes only to the worktree, the profile and `/dev` terminals; writes to `.git` entries at any depth and to agent customization paths (case-insensitive) denied; reads only of the OS, the system Git, the worktree, its Git directories (read-only), the profile and owner-configured toolchain/read-only paths; programs only from the OS, the system Git, the toolchain and read-only paths (the worktree only with the owner's `worktree_exec`) | `adapters/edit_shell_macos.shell_policy` | `test_shell_mode.py` (policy text; real probes on darwin) |
+| S4 | Last-wins denials: private home folders and files (`~/.ssh`, `~/.aws`, `~/.config`, `~/.codex`, `~/.gnupg`, `~/.gemini`, `~/.claude`, `~/.gitconfig`, `~/.git-credentials`, `~/.netrc`, `~/.npmrc`, `~/.agy-bridge`, `~/Library/Keychains`, ...), secret-shaped files anywhere (`.env*`, `*.env`, `npmrc`, SSH key names, `credentials*.json`, `*.tfvars`, `*.tfstate*`, `.dev.vars`, `.vault-token`, `.secret(s)`) and key files under homes, temp and volumes; `mach-lookup` only of the logger and `trustd` (no Keychain) | `adapters/edit_shell_macos` | `test_shell_mode.py` |
+| S5 | No push credentials in reach: `git-credential-*`, `git-remote-http(s)`, `ssh`, `security` and other credential or session tools cannot run; the Git directories are read-only; no host Unix socket can be connected to or bound except inside the worktree and the profile and the name-resolution socket | `adapters/edit_shell_macos` | `test_shell_mode.py` (push, credential fill and socket probes with a listener outside both) |
+| S6 | The toolchain beyond the OS tools and system Git is owner configuration (`~/.agy-bridge/shell.json`, 0600, outside every repository, or `--toolchain`/`--read-only`); a repository file cannot widen it; shared system roots, per-user temp and cache roots, homes and folders directly in them, `~/Library`, shared tool data folders, the profile, private home folders, `.env*` paths and paths inside the worktree are refused; nothing widens inside a home | `core/shell_config.py`, `adapters/shell_sandbox._allowance` | `test_shell_mode.py` |
 | S7 | `--gemini-api-key`, `--file`, `--glob` and `--check` are refused in shell mode; the session still denies URL, MCP and `unsandboxed` tools | `app/implement_shell.py`, `adapters/agy._session_settings` | `test_shell_mode.py` |
-| S8 | The result is the worktree diff recorded through a private index (the worktree's index and branch are never changed by the bridge), checked like a snapshot patch (I1, I2, R5, no links or nested repositories); `jobs apply` only confirms the worktree still matches the reviewed hash and HEAD is still the base | `adapters/worktree.export`, `app/implement_shell.confirm` | `test_shell_mode.py` |
+| S8 | The result is the worktree diff recorded through a private index (the worktree's index and branch are never changed by the bridge), checked like a snapshot patch (I1, I2, R5, no links or nested repositories); `jobs apply` only confirms the worktree still matches the reviewed hash and HEAD is still the base, exporting again just before `applied` | `adapters/worktree.export`, `app/implement_shell.confirm` | `test_shell_mode.py` |
+| S9 | The whole worktree, ignored paths included, is inventoried before and after the turn (type, mode, size, mtime, ctime, inode); outside the reviewed diff, new or changed `.git` entries, agent customization names, links, executables and set-ID files fail the job; other ignored-path changes are reported; checks run on a fresh checkout of the reviewed diff, never in the agent's worktree | `adapters/worktree_scan`, `adapters/worktree.scan`, `app/implement_shell._save` | `test_shell_mode.py` (`.git` built in `TMPDIR` and moved in, executable in `node_modules/.bin`) |
+| S10 | Only the turn's proven process tree is ever signalled: descendants of the worker recorded by parent PID, user and start time while the turn runs; each signal is preceded by a fresh check (recorded, same start time, same user, started after the turn) and anything else raises without a signal. A process that escaped the tree (fork, `setsid`, fork) is detected through the turn's policy (it may stat the run's marker file and not a second existing file beside it), never signalled, and fails the job closed (`worktree_untrusted`) | `adapters/shell_processes`, `app/implement_shell` | `test_shell_processes.py` (host selection empty, guard refuses unrecorded PIDs, only the test's own tree signalled), `test_shell_mode.py` (detached survivor probes) |
 
 Residual risks of shell mode, not mitigated:
 
 - **Exfiltration over the network.** `(allow network*)` stays (AGY needs its provider): any program in the shell can
   send what it can read (the worktree, its Git history and objects, configured read-only paths, the profile's AGY
-  sign-in token) to any host, and reach loopback services, the LAN and cloud metadata
+  sign-in token) to any host over TCP or UDP, and reach loopback services, the LAN and cloud metadata
   ([network exposure](#network-exposure-of-the-agy-agent)). Use shell mode only for repositories whose whole
   history may reach the provider, and on a host without sensitive local services.
 - **Tracked secrets.** The denials cover secret-shaped file names, not secret content: a key committed inside an
   ordinary tracked file is readable. The patch is scanned (R5) on export; the worktree is not scanned beforehand.
 - **Local side effects inside the allowed areas.** The agent can delete or rewrite anything in the worktree
   (including ignored files that are not in the diff) and in its profile; the worktree is disposable by design.
+  Ignored-path changes that are not refused (S9) are only reported; do not run anything in the agent's worktree.
+- **Secret names not on the list.** The denials cover common secret file names. An ignored secret file with another
+  name in the worktree (for example `service-account.yaml`, `secrets.toml`, `auth.json`) is readable by the shell.
+  Keep such files out of a worktree used for shell mode, or add their names to the repository's deny list (which
+  limits the patch, not reads).
+- **Detached processes.** A process that detaches before the tracker sees it is never signalled (it cannot be
+  proven to be the job's); the job fails closed and the worktree must be discarded, but the process keeps running
+  until it exits or the user ends it. A process that hangs in kernel state `UE` (seen on macOS 13 for copies of
+  system binaries started from a writable folder under `sandbox-exec`, the reason `worktree_exec` is off by
+  default) cannot be stopped by anyone and stays until reboot; the job then fails with `cleanup_unconfirmed`.
+- **PID reuse.** Between the fresh check and the signal a recorded process could exit and its PID be reused; the
+  window is a few microseconds and the start time is checked immediately before `kill`.
 - **Toolchain trust.** Configured toolchains and read-only paths run with the agent's policy; a writable toolchain
   is not possible (writes are limited), but a toolchain that itself reads credentials from a non-denied location
   would expose them.
-- **Name-based denials.** The tool denials are by path and file name. A copied binary still runs under the same
-  policy (no Keychain service, no private files, no session sockets), so copying `ssh` or `security` gains nothing,
-  but the list is defense in depth, not the boundary.
+- **Name-based denials.** The tool denials are by path and file name. A copy of a tool cannot run from the
+  worktree or the profile unless the owner sets `worktree_exec`; even then it runs under the same policy (no
+  Keychain service, no private files, no session sockets), so the list is defense in depth, not the boundary.
 - **Measured scope.** The policy and the probes were measured on macOS 13 with stub agents and real tools (bash,
   Git, Python, node). A real AGY turn with the command tool has not been measured yet; pilot one job before relying
   on it.

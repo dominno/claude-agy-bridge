@@ -213,17 +213,20 @@ Use shell mode only when the user asks for it or approves it for a task that nee
 rendering, a large import tree). AGY then works directly in a clean linked git worktree, may run programs there
 under a Seatbelt policy, and keeps the host network for its provider. Tell the user the risk before launch: anything
 the shell can read (the worktree, its Git history, configured read-only paths, the profile's sign-in) can leave the
-machine. Denied regardless: writes outside the worktree and profile, `.env*`/`*.env` files and private keys,
-`~/.ssh`, `~/.config`, `~/.aws`, `~/.codex`, Keychains and other private home data, Git credential helpers and
-HTTPS/SSH transports, ssh-agent sockets. Programs beyond the OS tools and system Git come only from the owner's
+machine. Denied regardless: writes outside the worktree and profile, `.env*`/`*.env` files, private keys and
+common credential files, `~/.ssh`, `~/.config`, `~/.aws`, `~/.codex`, Keychains and other private home data, Git
+credential helpers and HTTPS/SSH transports, every host Unix socket outside the worktree and profile, and programs
+written into the worktree (unless the owner sets `worktree_exec`). Programs beyond the OS tools and system Git come only from the owner's
 `~/.agy-bridge/shell.json` or `--toolchain`; never add entries on the user's behalf.
 
 1. Preview: `"<skill>/scripts/agy-bridge" jobs start --dry-run --worktree "<absolute worktree>" --shell -- "<task>"`.
 2. Confirm with the user (plan, toolchain and the risk above), then submit with `--profile "<dedicated Antigravity home>"`
    added. `--file`, `--glob`, `--check` and `--gemini-api-key` are refused in this mode.
-3. Review `jobs patch <id> --raw`, run the task's checks in the worktree yourself, and only then
-   `jobs apply <id> --sha256 <reviewed hash>`: in shell mode it only confirms the worktree still holds the reviewed
-   diff. The user (or you, when asked) commits in the worktree. Details: [shell mode](references/IMPLEMENT.md#shell-mode-work-in-a-git-worktree-with-commands-macos).
+3. Review `jobs patch <id> --raw` and `jobs show <id>` (`ignored_changes`, `worktree_refused`,
+   `worktree_untrusted`). Run the task's checks on a fresh checkout of the base commit with the reviewed diff
+   applied, never in the agent's worktree, and only then `jobs apply <id> --sha256 <reviewed hash>`: in shell mode
+   it only confirms the worktree still holds the reviewed diff. A job that failed with `survivor_untrusted` left a
+   detached process: discard that worktree and tell the user. The user (or you, when asked) commits in the worktree. Details: [shell mode](references/IMPLEMENT.md#shell-mode-work-in-a-git-worktree-with-commands-macos).
 
 ## jobs
 
