@@ -265,13 +265,14 @@ def test_prepare_accepts_only_a_clean_linked_worktree_without_credentials(linked
         git(repo, 'config', '--unset', key)
     git(repo, 'config', 'remote.origin.url', 'git@example.invalid:r.git')
     assert worktree.prepare(str(tree))['root'] == str(tree)
-    for harmless in ('ssh://git@example.invalid/r.git', 'https://example.invalid/r.git?ref=main'):
-        git(repo, 'config', 'remote.origin.url', harmless)
-        assert worktree.prepare(str(tree))['root'] == str(tree)
-    git(repo, 'config', 'remote.origin.url', 'https://example.invalid/r.git?access_token=not-a-real-token')
-    with pytest.raises(config.UsageError, match='credential in a URL query') as raised:
-        worktree.prepare(str(tree))
-    assert 'not-a-real-token' not in str(raised.value)
+    git(repo, 'config', 'remote.origin.url', 'ssh://git@example.invalid/r.git')  # an SSH user name alone
+    assert worktree.prepare(str(tree))['root'] == str(tree)
+    for url in ('https://example.invalid/r.git?access_token=not-a-real-token',
+                'https://example.invalid/r.git?t=not-a-real-token'):
+        git(repo, 'config', 'remote.origin.url', url)
+        with pytest.raises(config.UsageError, match='query string') as raised:
+            worktree.prepare(str(tree))
+        assert 'not-a-real-token' not in str(raised.value)
     git(repo, 'config', 'remote.origin.url', 'git@example.invalid:r.git')
 
 
@@ -848,12 +849,117 @@ def test_darwin_a_read_only_program_does_not_run(linked, tmp_path):
     assert _sandboxed(linked, script, tools, read_only=[str(tools)])[1] == ['denied', 'readable']
 
 
-def test_script_changes_in_ignored_paths_are_always_listed():
-    before = {}
-    after = {'build/f%02d.txt' % number: (0o100000, 0o644, 1, 1, 1, number) for number in range(30)}
-    after['build/zz/evil.js'] = (0o100000, 0o644, 1, 1, 1, 99)
-    refused, reported, total = worktree_scan.changes(before, after, set())
-    assert not refused and total == 31 and len(reported) == 21 and 'build/zz/evil.js' in reported
-    many = {'build/s%03d.py' % number: (0o100000, 0o644, 1, 1, 1, number) for number in range(250)}
+def test_every_loadable_change_in_ignored_paths_is_listed_and_bytecode_is_refused():
+    def entry(number):
+        return (0o100000, 0o644, 1, 1, 1, number)
+    after = {'build/f%02d.txt' % number: entry(number) for number in range(30)}
+    loadable = ['build/zz/evil.js', 'build/app.jsx', 'build/pkg/package.json', 'build/Makefile', 'build/setup.cfg',
+                'build/pyproject.toml', 'build/_/pre-commit', 'build/lib.so']
+    after.update((rel, entry(100 + number)) for number, rel in enumerate(loadable))
+    refused, reported, total = worktree_scan.changes({}, after, set())
+    assert not refused and total == 38 and set(loadable) <= set(reported)
+    assert len([item for item in reported if item.endswith('.txt')]) == 20
+    refused, _, _ = worktree_scan.changes({}, {'src/__pycache__/app.cpython-312.pyc': entry(1)}, set())
+    assert refused == ['src/__pycache__/app.cpython-312.pyc (Python bytecode)']
+    many = {'build/s%03d.json' % number: entry(number) for number in range(510)}
     refused, _, _ = worktree_scan.changes({}, many, set())
-    assert refused and 'more than 200' in refused[-1]
+    assert refused and 'more than 500' in refused[-1]
+    assert 'PYTHONDONTWRITEBYTECODE=1' in edit_shell_macos.shell_environment('/p', '/p/tmp', '/usr/bin')
+
+
+
+# --- third review: nested repositories and submodules, the Git configuration allow-list, scan order -----------------
+
+def _proof_repository(folder, proof):
+    """A repository whose own configuration runs a clean filter that writes `proof`, with a modified file."""
+    git(folder, 'init', '--quiet', '--template=')
+    git(folder, 'config', 'filter.proof.clean', "sh -c 'echo fired > %s; cat'" % proof)
+    (folder / '.gitattributes').write_text('* filter=proof\n')
+    (folder / 'f.txt').write_text('f\n')
+    git(folder, 'add', '--', '.gitattributes', 'f.txt')
+    git(folder, '-c', 'user.name=F', '-c', 'user.email=t@invalid', 'commit', '--quiet', '-m', 'x')
+    (folder / 'f.txt').write_text('changed\n')
+
+
+def test_prepare_refuses_submodules_and_never_runs_a_nested_filter(tmp_path):
+    repo, tree, _ = _make_linked(tmp_path.resolve())
+    inner = tmp_path / 'inner'
+    inner.mkdir()
+    git(inner, 'init', '--quiet', '--template=')
+    (inner / 'i.txt').write_text('i\n')
+    git(inner, 'add', '--', 'i.txt')
+    git(inner, '-c', 'user.name=F', '-c', 'user.email=t@invalid', 'commit', '--quiet', '-m', 'x')
+    head = git(inner, 'rev-parse', 'HEAD').stdout.decode().strip()
+    git(tree, 'update-index', '--add', '--cacheinfo', '160000,%s,mod' % head)
+    git(tree, '-c', 'user.name=F', '-c', 'user.email=t@invalid', 'commit', '--quiet', '-m', 'submodule')
+    proof = tmp_path / 'proof'
+    (tree / 'mod').mkdir(exist_ok=True)
+    _proof_repository(tree / 'mod', proof)
+    proof.unlink(missing_ok=True)
+    with pytest.raises(config.UsageError, match='submodules'):
+        worktree.prepare(str(tree))
+    assert not proof.exists()
+
+
+@pytest.mark.parametrize('place', ['sub', 'build/sub'])
+@pytest.mark.parametrize('real_sandbox', [False, pytest.param(True, marks=darwin_only)])
+def test_a_repository_moved_in_is_refused_before_host_git_runs(linked, tmp_path, monkeypatch, capsys, real_sandbox,
+                                                               place):
+    _, tree, _ = linked
+    proof = tmp_path / 'proof'
+    body = ('d=$(mktemp -d); mkdir "$d/sub" && cd "$d/sub" && /usr/bin/git init -q --template= && '
+            '/usr/bin/git config filter.proof.clean "sh -c \'echo fired > %s; cat\'" && '
+            "echo '* filter=proof' > .gitattributes && echo f > f.txt && cd - >/dev/null\n"
+            'mkdir -p build; mv "$d/sub" %s\n'
+            "echo 'value = 1' > src/app.txt" % (proof, place))
+    code, job = _run_job(linked, tmp_path, monkeypatch, body, real_sandbox)
+    status = implement._status(job)
+    assert code == config.EXIT_REFUSED, capsys.readouterr().err
+    assert any(item.startswith(place + '/.git') for item in status['worktree_refused'])
+    assert (tree / place / '.git').is_dir()  # the move itself worked
+    assert not proof.exists() and 'patch_sha256' not in status
+
+
+def test_host_git_runs_without_transports_submodule_recursion_or_lazy_fetch(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(workspace.process, 'run', lambda argv, **kw: calls.append((argv, kw['env'])) or
+                        subprocess.CompletedProcess(argv, 0, b'', b''))
+    workspace.run_git(['status'], str(tmp_path), {'HOME': str(tmp_path)})
+    argv, env = calls[0]
+    for setting in ('core.hooksPath=/dev/null', 'core.fsmonitor=false', 'protocol.allow=never',
+                    'submodule.recurse=false', 'diff.ignoreSubmodules=all'):
+        assert setting in argv
+    assert env['GIT_NO_LAZY_FETCH'] == '1'
+
+
+@pytest.mark.parametrize('key, value', [
+    ('remote.origin.uploadpack', 'sh -c x'), ('remote.origin.vcs', 'x'), ('protocol.ext.allow', 'always'),
+    ('core.gitProxy', 'x'), ('core.worktree', '/somewhere'), ('core.alternateRefsCommand', 'x'),
+    ('sendemail.smtpPass', 'not-a-real-token'), ('remote.origin.promisor', 'true'), ('submodule.x.url', 'u'),
+    ('difftool.x.cmd', 'x'), ('gpg.program', 'x'), ('http.proxy', 'http://proxy.invalid:8080'),
+    ('core.sshCommand', 'ssh'), ('someTool.apiToken', 'not-a-real-token'), ('remote.origin.helper', 'x')])
+def test_the_git_configuration_allow_list_refuses_programs_secrets_and_unknown_sections(linked, key, value):
+    repo, tree, _ = linked
+    git(repo, 'config', key, value)
+    with pytest.raises(config.UsageError, match='refused for shell mode') as raised:
+        worktree.prepare(str(tree))
+    assert 'not-a-real-token' not in str(raised.value)
+
+
+def test_the_git_configuration_allow_list_accepts_ordinary_settings(linked):
+    repo, tree, _ = linked
+    for key, value in (('core.hooksPath', '.husky'), ('branch.task.remote', 'origin'), ('user.name', 'Someone'),
+                       ('alias.co', 'checkout'), ('pull.rebase', 'true'), ('remote.origin.url', 'git@h.invalid:r'),
+                       ('remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*'), ('lfs.locksverify', 'false')):
+        git(repo, 'config', key, value)
+    assert worktree.prepare(str(tree))['root'] == str(tree)
+
+
+def test_an_export_failure_on_a_stopped_turn_still_runs_the_scan(linked, tmp_path, monkeypatch, capsys):
+    _, tree, _ = linked
+    body = ("echo note > AGENTS.md; mkdir -p build/bin; printf '#!/bin/sh\\n' > build/bin/tool; "
+            "chmod 755 build/bin/tool\nexit 7")
+    code, job = _run_job(linked, tmp_path, monkeypatch, body, False)
+    status = implement._status(job)
+    assert code == config.EXIT_REFUSED and status['phase'] == 'failed', capsys.readouterr().err
+    assert 'build/bin/tool (an executable file)' in status['worktree_refused']  # scanned though the export failed
