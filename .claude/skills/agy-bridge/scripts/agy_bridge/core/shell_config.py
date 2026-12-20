@@ -9,13 +9,18 @@ files can steer the agent), so a file inside it must never widen the sandbox it 
       "toolchain": ["/opt/tools/node-22"],
       "read_only": [],
       "repositories": {
-        "/home/me/src/project": {"toolchain": ["/home/me/src/project/.venv"], "read_only": []}
+        "/home/me/src/project": {"toolchain": ["/home/me/src/project/.venv"], "read_only": [],
+                                 "worktree_exec": false}
       }
     }
 
 `toolchain` entries are directories (or a program inside one) the shell may read and execute; `read_only` entries
 are extra paths it may read. A `repositories` key is the main checkout of a repository; its entries apply to every
 linked worktree of it. Built-in defaults are only the operating system tools and the system Git.
+
+`worktree_exec` (default false, top level or per repository) lets the shell execute programs from the worktree
+itself. Off, a program the agent writes into the worktree (or a copied system binary) never runs; scripts still
+run through their interpreter (`bash script.sh`, `node script.js`).
 """
 from __future__ import annotations
 
@@ -27,6 +32,7 @@ from . import config, r5_allow, rootcheck
 
 NAME = 'shell.json'
 KINDS = ('toolchain', 'read_only')
+EXEC = 'worktree_exec'
 MAX_ENTRIES = 64
 MAX_BYTES = 256 * 1024
 
@@ -48,9 +54,13 @@ def _paths(value, where):
 
 
 def _section(data, where):
-    if not isinstance(data, dict) or set(data) - set(KINDS):
-        raise config.UsageError('%s in %s may only contain toolchain and read_only' % (where, NAME))
-    return {kind: _paths(data.get(kind, []), where + '.' + kind) for kind in KINDS}
+    if not isinstance(data, dict) or set(data) - set(KINDS) - {EXEC}:
+        raise config.UsageError('%s in %s may only contain toolchain, read_only and %s' % (where, NAME, EXEC))
+    section = {kind: _paths(data.get(kind, []), where + '.' + kind) for kind in KINDS}
+    if not isinstance(data.get(EXEC, False), bool):
+        raise config.UsageError('%s.%s in %s must be true or false' % (where, EXEC, NAME))
+    section[EXEC] = data.get(EXEC, False)
+    return section
 
 
 def _read(path):
@@ -70,12 +80,12 @@ def load():
     try:
         data = _read(location())
     except FileNotFoundError:
-        return {'toolchain': [], 'read_only': [], 'repositories': {}}
+        return {'toolchain': [], 'read_only': [], EXEC: False, 'repositories': {}}
     except (OSError, ValueError, UnicodeError) as exc:
         raise config.UsageError('%s could not be read safely: %s' % (NAME, type(exc).__name__)) from None
-    if not isinstance(data, dict) or set(data) - {'toolchain', 'read_only', 'repositories'}:
-        raise config.UsageError('%s may only contain toolchain, read_only and repositories' % NAME)
-    result = _section({kind: data.get(kind, []) for kind in KINDS}, 'top level')
+    if not isinstance(data, dict) or set(data) - {'toolchain', 'read_only', EXEC, 'repositories'}:
+        raise config.UsageError('%s may only contain toolchain, read_only, %s and repositories' % (NAME, EXEC))
+    result = _section({key: data[key] for key in (*KINDS, EXEC) if key in data}, 'top level')
     repositories = data.get('repositories', {})
     if not isinstance(repositories, dict):
         raise config.UsageError('repositories in %s must be an object keyed by repository path' % NAME)
@@ -89,10 +99,20 @@ def load():
 def for_worktree(worktree, extra_toolchain=(), extra_read_only=()):
     """Toolchain and read-only lists for one worktree: the owner file (top level and its repository's entry), then
     the ones the owner passed on the command line. Duplicates are dropped; order is kept."""
-    data = load()
-    repo = os.path.realpath(r5_allow.repository(rootcheck.canonical_path(worktree)))
-    section = data['repositories'].get(repo, {'toolchain': [], 'read_only': []})
+    data, section = _for(worktree)
     merged = {}
     for kind, extra in (('toolchain', extra_toolchain), ('read_only', extra_read_only)):
         merged[kind] = list(dict.fromkeys([*data[kind], *section[kind], *extra]))
     return merged['toolchain'], merged['read_only']
+
+
+def _for(worktree):
+    data = load()
+    repo = os.path.realpath(r5_allow.repository(rootcheck.canonical_path(worktree)))
+    return data, data['repositories'].get(repo, {'toolchain': [], 'read_only': [], EXEC: False})
+
+
+def worktree_exec(worktree):
+    """True when the owner file lets the shell execute programs from this worktree (top level or its repository)."""
+    data, section = _for(worktree)
+    return bool(data[EXEC] or section[EXEC])
