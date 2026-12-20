@@ -16,6 +16,10 @@ class Worktree(Protocol):
 
     def export(self, root, base_commit, extra_deny=(), owner_repo=None): ...
 
+    def snapshot(self, root) -> dict: ...
+
+    def scan(self, root, base_commit, before, exported, extra_deny=()) -> dict: ...
+
 
 use = Slot('worktree')
 bind = use.bind

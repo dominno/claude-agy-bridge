@@ -12,13 +12,18 @@ import re
 import tempfile
 
 from ..core import config, r5_allow, rootcheck, stage
-from . import workspace
+from . import workspace, worktree_scan
+
+snapshot = worktree_scan.snapshot
 
 GIT_TIMEOUT_S = 300
 _OID = re.compile(rb'[0-9a-f]{40}|[0-9a-f]{64}')
 _RAW = re.compile(rb':([0-7]{6}) ([0-7]{6}) ([0-9a-f]+) ([0-9a-f]+) ([ADMT])')
 _KINDS = {b'A': 'added', b'D': 'deleted', b'M': 'modified', b'T': 'modified'}
-_URL_USERINFO = re.compile(r'^[a-z][a-z0-9+.-]*://[^/?#]*@', re.IGNORECASE)
+# user[:password]@ after a URL scheme, anywhere in a value or a key (url.<base>.insteadOf keys hold URLs).
+_USERINFO = re.compile(r'[a-z][a-z0-9+.-]*://[^/?#\s]*@', re.IGNORECASE)
+_HTTP_SECRETS = ('extraheader', 'cookiefile', 'sslkey', 'sslcert', 'sslcertpasswordprotected', 'proxysslkey',
+                 'proxysslcert')
 
 
 class Error(config.UsageError):
@@ -37,16 +42,20 @@ def _line(result):
 
 
 def _config_refusal(listing):
-    """The first local Git setting that would hand out credentials or run a program on the host, else None."""
+    """The first local Git setting that could hand out credentials, read another config file or run a program on
+    the host, else None. The sandbox can read the repository's Git configuration, so nothing secret may be in it."""
     for entry in listing.split(b'\0'):
         key, _, value = entry.decode('utf-8', 'replace').partition('\n')
         key = key.lower()
-        if re.fullmatch(r'remote\..+\.(push)?url', key) and _URL_USERINFO.match(value):
-            return '%s carries user information (a token or password in the URL)' % stage.printable(key)
-        if key.startswith('http.') and key.endswith('.extraheader') or key == 'http.extraheader':
-            return '%s sends an extra HTTP header (usually a credential)' % stage.printable(key)
-        if re.fullmatch(r'filter\..+\.(clean|smudge|process)', key):
-            return '%s defines a filter program that would run on agent-written files' % stage.printable(key)
+        name = stage.printable(_USERINFO.sub('<url with user information>', key))
+        if _USERINFO.search(key) or _USERINFO.search(value):
+            return '%s carries user information in a URL (a token or password)' % name
+        if key.startswith(('include.', 'includeif.')):
+            return '%s includes another configuration file' % name
+        if key.startswith('credential.') or key.startswith('http.') and key.rsplit('.', 1)[-1] in _HTTP_SECRETS:
+            return '%s configures credentials, cookies, a client key or an extra header' % name
+        if key in ('core.sshcommand', 'core.askpass') or re.fullmatch(r'filter\..+\.(clean|smudge|process)', key):
+            return '%s names a program that would run on the host' % name
     return None
 
 
@@ -154,3 +163,22 @@ def export(root, base_commit, extra_deny=(), owner_repo=None):
     if not patch or len(patch) > workspace.MAX_DIFF_BYTES:
         raise Error('worktree diff is missing or exceeds its size limit')
     return workspace.Changes(tuple((kind, rel) for kind, rel, *_ in changes), patch, {})
+
+
+def tracked(root, base_commit):
+    """Every file path tracked at base_commit."""
+    with tempfile.TemporaryDirectory(prefix='agy-worktree-git-') as home:
+        listing = _git(['ls-tree', '-r', '-z', '--name-only', '--full-tree', base_commit], root, home).stdout
+    return {item.decode('utf-8', 'surrogateescape') for item in listing.split(b'\0') if item}
+
+
+def scan(root, base_commit, before, exported, extra_deny=()):
+    """Compare the whole worktree (ignored paths included) with the `before` snapshot. Returns {'refused': [...],
+    'reported': [...], 'reported_total': n}: what the Git export did not cover, refused or only reported."""
+    covered = tracked(root, base_commit) | set(exported)
+    for rel in list(covered):
+        parts = rel.split('/')
+        covered.update('/'.join(parts[:end]) for end in range(1, len(parts)))
+    deny = tuple(dict.fromkeys((*extra_deny, *workspace.EDIT_DENY)))
+    refused, reported, total = worktree_scan.changes(before, snapshot(root), covered, deny)
+    return {'refused': refused, 'reported': reported, 'reported_total': total}
