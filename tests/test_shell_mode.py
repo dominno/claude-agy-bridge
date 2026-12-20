@@ -963,3 +963,69 @@ def test_an_export_failure_on_a_stopped_turn_still_runs_the_scan(linked, tmp_pat
     status = implement._status(job)
     assert code == config.EXIT_REFUSED and status['phase'] == 'failed', capsys.readouterr().err
     assert 'build/bin/tool (an executable file)' in status['worktree_refused']  # scanned though the export failed
+
+
+# --- fourth review: settings that hide changes, scan failures, small additions -----------------------------------
+
+@pytest.mark.parametrize('key, value', [
+    ('core.sparseCheckout', 'true'), ('core.sparseCheckoutCone', 'true'), ('index.sparse', 'true'),
+    ('core.fileMode', 'false'), ('core.autocrlf', 'true'), ('core.autocrlf', 'input'), ('core.pager', 'less'),
+    ('core.editor', 'vi'), ('lfs.customtransfer.x.path', 'x'), ('lfs.standalonetransferagent', 'x'),
+    ('gc.preAutoHook', 'x'), ('remote.origin.url', 'ext::sh -c x'), ('remote.origin.pushurl', 'fd::3'),
+    ('url.ext::sh -c x.insteadOf', 'https://example.invalid/')])
+def test_settings_that_hide_changes_or_run_programs_are_refused(linked, key, value):
+    repo, tree, _ = linked
+    git(repo, 'config', key, value)
+    with pytest.raises(config.UsageError, match='refused for shell mode'):
+        worktree.prepare(str(tree))
+
+
+def test_the_harmless_values_of_those_settings_are_accepted(linked):
+    repo, tree, _ = linked
+    for key, value in (('core.fileMode', 'true'), ('core.autocrlf', 'false'), ('core.sparseCheckout', 'false'),
+                       ('index.sparse', 'no')):
+        git(repo, 'config', key, value)
+    assert worktree.prepare(str(tree))['root'] == str(tree)
+
+
+def test_a_tracked_path_counts_as_covered_only_while_its_type_and_mode_are_unchanged(linked):
+    _, tree, _ = linked
+    base = worktree.prepare(str(tree))['base_commit']
+    before = worktree.snapshot(str(tree))
+    (tree / 'src' / 'app.txt').chmod(0o755)  # Git told to ignore modes would export nothing
+    (tree / 'old.txt').unlink()
+    (tree / 'old.txt').symlink_to('/etc/hosts')
+    (tree / 'src' / 'app.txt').touch()
+    found = worktree.scan(str(tree), base, before, exported=())
+    assert sorted(found['refused']) == ['old.txt (a symbolic link)', 'src/app.txt (an executable file)']
+    (tree / 'src' / 'app.txt').chmod(0o644)
+    (tree / 'src' / 'app.txt').write_text('value = 0\n')  # same type and mode: the export decides
+    (tree / 'old.txt').unlink()
+    (tree / 'old.txt').write_text('remove me\n')
+    assert worktree.scan(str(tree), base, before, exported=())['refused'] == []
+
+
+def test_a_folder_the_scan_cannot_read_refuses_the_job_even_when_the_turn_stopped(linked, tmp_path, monkeypatch,
+                                                                                 capsys):
+    _, tree, _ = linked
+    code, job = _run_job(linked, tmp_path, monkeypatch, 'mkdir -p build/locked && chmod 000 build/locked\nexit 7',
+                         False)
+    try:
+        status = implement._status(job)
+        assert code == config.EXIT_REFUSED and status['phase'] == 'failed', capsys.readouterr().err
+        assert status['worktree_refused'][0].startswith('the worktree could not be scanned')
+        _stub_agent(tmp_path, ':')
+        assert main(['jobs', 'resume', job.name, '--foreground']) != 0
+        assert implement._status(job)['phase'] == 'failed'
+    finally:
+        (tree / 'build' / 'locked').chmod(0o700)
+
+
+def test_build_files_with_inert_looking_names_are_listed():
+    def entry(number):
+        return (0o100000, 0o644, 1, 1, 1, number)
+    names = ['build/CMakeLists.txt', 'build/requirements.txt', 'build/requirements-dev.txt', 'build/a.out']
+    after = {'build/f%02d.txt' % number: entry(number) for number in range(30)}
+    after.update((name, entry(100 + number)) for number, name in enumerate(names))
+    refused, reported, _ = worktree_scan.changes({}, after, set())
+    assert not refused and set(names) <= set(reported)
