@@ -135,6 +135,9 @@ def _launch(job, foreground, initial=False):
         state = store.load(job)
         if state.get('failure_kind') == 'cleanup_unconfirmed':
             raise config.UsageError('cannot resume this workspace after subprocess cleanup could not be confirmed')
+        if state.get('worktree_refused') or state.get('worktree_untrusted'):
+            raise config.UsageError('cannot resume a shell-mode job whose worktree is untrusted; discard the '
+                                    'worktree and start again in a fresh one')
         if state['phase'] == 'applying':
             raise config.UsageError('this job has an unfinished apply; retry it with the same reviewed SHA-256')
         if not initial and state['phase'] in REVIEWABLE | {'applied'}:

@@ -280,8 +280,10 @@ def _after_turn(run, work, result, last_changes, save=None):
     stopped = result.exit_code or (config.EXIT_TIMEOUT if time.monotonic() >= run.deadline else 0)
     try:
         last_changes = save() if save is not None else _save_candidate(run.job, state, work)
-    except (config.UsageError, OSError):
-        if not stopped and not run.should_cancel():
+    except (config.UsageError, OSError) as exc:
+        # A refusal of the worktree or an unconfirmed cleanup always wins over a stopped turn.
+        if (getattr(exc, 'fatal', False) or isinstance(exc, edit_sandbox.CleanupError)
+                or (not stopped and not run.should_cancel())):
             raise
     if run.should_cancel() or stopped == 130:
         raise _Finished(run.finish('canceled', 130))

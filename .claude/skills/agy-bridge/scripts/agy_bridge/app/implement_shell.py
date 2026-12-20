@@ -17,11 +17,13 @@ reviewed diff refuse the job; other ignored-path changes are reported in the job
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import tempfile
 import time
 import uuid
+import zlib
 
 from ..core import config, shell_config
 from ..port import edit_sandbox, job_store, model_runner, safety, shell_sandbox
@@ -124,7 +126,7 @@ def _check_detached(job, state):
     marker, other = _markers(job, state)
     if marker and shell_sandbox.use().detached(marker, other, state['turn_started_us']):
         state.update(worktree_untrusted=True, failure_kind='survivor_untrusted')
-        raise config.UsageError('a process of the job detached from the turn and is still running; it was not '
+        raise WorktreeRefused('a process of the job detached from the turn and is still running; it was not '
                                 'stopped because it cannot be proven to be the job\'s. Treat the worktree as '
                                 'untrusted: discard it and start again in a fresh worktree')
 
@@ -147,8 +149,34 @@ def _export(state):
                                       state['owner_repository'])
 
 
+class WorktreeRefused(config.UsageError):
+    """The worktree may not be trusted or reviewed; never swallowed when a turn also stopped."""
+    fatal = True
+
+
+INVENTORY_LIMIT = 256 * 1024 * 1024
+
+
+def _inventory(job, state):
+    """The job's pre-turn inventory: taken once, before the first turn, and kept for every later turn."""
+    name = state.get('inventory_file')
+    if name:
+        data = safety.read(str(job), name, INVENTORY_LIMIT)
+        if hashlib.sha256(data).hexdigest() != state.get('inventory_sha256'):
+            raise WorktreeRefused('the job inventory does not match its record; start a new job')
+        return {entry[0]: tuple(entry[1:]) for entry in json.loads(zlib.decompress(data))}
+    snapshot = worktree_port.use().snapshot(state['worktree'])
+    data = zlib.compress(json.dumps(sorted([rel, *values] for rel, values in snapshot.items())).encode('ascii'))
+    digest = hashlib.sha256(data).hexdigest()
+    job_store.use().write(job, 'inventory-%s.json.z' % digest, data)
+    state.update(inventory_file='inventory-%s.json.z' % digest, inventory_sha256=digest)
+    job_store.use().save(job, state)
+    return snapshot
+
+
 def _save(job, state, before=None, tracker=None):
     _stop_turn(job, state, tracker)
+    worktree_port.use().check_config(state['worktree'])
     changes = _export(state)
     if before is not None:
         found = worktree_port.use().scan(state['worktree'], state['base_commit'], before,
@@ -156,11 +184,19 @@ def _save(job, state, before=None, tracker=None):
         state.update(ignored_changes=found['reported'], ignored_changes_total=found['reported_total'])
         if found['refused']:
             state['worktree_refused'] = found['refused'][:5]
-            raise config.UsageError('the job left refused entries outside the reviewed diff (ignored paths '
-                                    'included): ' + '; '.join(found['refused'][:5]))
+            raise WorktreeRefused('the job left refused entries outside the reviewed diff (ignored paths '
+                                  'included): ' + '; '.join(found['refused'][:5]))
     _validate_scope(state, (path for _, path in changes.paths))
     implement_work._checkpoint(job, state, changes)
     return changes
+
+
+def _check_trusted(state):
+    """A worktree a job left refused entries in, or where a process escaped, is never resumed or applied."""
+    if state.get('worktree_untrusted') or state.get('worktree_refused'):
+        raise WorktreeRefused('the worktree of this job is untrusted (%s); discard it and start again in a fresh '
+                              'worktree' % ('a process detached from the turn' if state.get('worktree_untrusted')
+                                            else 'refused entries outside the reviewed diff'))
 
 
 def _check_head(state):
@@ -203,7 +239,9 @@ def work(job):
     def body():
         if run.should_cancel():
             return _finish(job, state, 'canceled', 130)
+        _check_trusted(state)
         _check_head(state)
+        worktree_port.use().check_config(state['worktree'])
         implement_work._profile(state['profile'], state['worktree'])
         agy = model_runner.use()
         exe = agy.find_agy(state['worktree'])
@@ -211,7 +249,7 @@ def work(job):
             exe=exe, should_cancel=run.should_cancel, deadline=run.deadline, **_paths(state)))
         agy.require_edit_version(version)
         marker = _new_marker(job, state)
-        inventory['before'] = worktree_port.use().snapshot(state['worktree'])
+        inventory['before'] = _inventory(job, state)
         inventory['tracker'] = shell_sandbox.use().track()
         result = _turn(run, exe, version, marker)
         implement_work._after_turn(run, None, result, None,
@@ -225,11 +263,10 @@ def confirm(job, state):
     """`jobs apply` for a shell-mode job: no process under the turn's policy is running (checked, never
     signalled), and the reviewed diff must still be exactly what the worktree holds (exported again just before
     the job is marked applied)."""
-    if state.get('worktree_untrusted'):
-        raise config.UsageError('the worktree of this job is untrusted (a process detached from the turn); '
-                                'discard it and start again in a fresh worktree')
+    _check_trusted(state)
     _check_detached(job, state)
     _check_head(state)
+    worktree_port.use().check_config(state['worktree'])
     changes = _export(state)
     if hashlib.sha256(changes.diff).hexdigest() != state['patch_sha256']:
         raise config.UsageError('the worktree no longer matches the reviewed patch; review it again with '

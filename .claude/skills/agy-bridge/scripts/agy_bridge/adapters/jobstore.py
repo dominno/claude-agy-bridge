@@ -191,6 +191,8 @@ def _check_worktree_state(state):
             or state.get('use_api_key') or not isinstance(state.get('base_commit'), str)
             or not isinstance(state.get('worktree_exec', False), bool)
             or not isinstance(state.get('turn_started_us', 0), int)
+            or not re.fullmatch(r'inventory-[0-9a-f]{64}[.]json[.]z', state.get('inventory_file') or
+                                'inventory-' + '0' * 64 + '.json.z')
             or not re.fullmatch(r'process-[0-9a-f]{32}[.]marker', state.get('process_marker') or
                                 'process-' + '0' * 32 + '.marker')):
         raise InvalidState('invalid shell-mode job settings')
