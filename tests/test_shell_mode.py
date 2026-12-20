@@ -17,7 +17,7 @@ import time
 import pytest
 
 from agy_bridge.adapters import (agy, edit_macos, edit_sandbox, edit_shell_macos, shell_processes, shell_sandbox,
-                                 workspace, worktree)
+                                 workspace, worktree, worktree_scan)
 from agy_bridge.app import implement
 from agy_bridge.core import config, rootcheck, shell_config, stage
 from agy_bridge.cli import main
@@ -265,6 +265,14 @@ def test_prepare_accepts_only_a_clean_linked_worktree_without_credentials(linked
         git(repo, 'config', '--unset', key)
     git(repo, 'config', 'remote.origin.url', 'git@example.invalid:r.git')
     assert worktree.prepare(str(tree))['root'] == str(tree)
+    for harmless in ('ssh://git@example.invalid/r.git', 'https://example.invalid/r.git?ref=main'):
+        git(repo, 'config', 'remote.origin.url', harmless)
+        assert worktree.prepare(str(tree))['root'] == str(tree)
+    git(repo, 'config', 'remote.origin.url', 'https://example.invalid/r.git?access_token=not-a-real-token')
+    with pytest.raises(config.UsageError, match='credential in a URL query') as raised:
+        worktree.prepare(str(tree))
+    assert 'not-a-real-token' not in str(raised.value)
+    git(repo, 'config', 'remote.origin.url', 'git@example.invalid:r.git')
 
 
 def test_export_records_every_change_through_a_private_index(linked):
@@ -723,3 +731,129 @@ def test_worktree_exec_comes_only_from_the_owner_file(linked):
     _owner_file({'worktree_exec': 'yes'})
     with pytest.raises(config.UsageError, match='true or false'):
         shell_config.worktree_exec(str(tree))
+
+
+# --- second review: host Git, resume, detection passes, read-only paths, report limit -----------------------------
+
+def test_host_git_never_runs_a_repository_hook_during_export(linked, tmp_path):
+    repo, tree, _ = linked
+    base = worktree.prepare(str(tree))['base_commit']
+    fired = tmp_path / 'hook-fired'
+    hooks = tree / 'tools' / 'hooks'
+    hooks.mkdir(parents=True)
+    hook = hooks / 'post-index-change'
+    hook.write_text('#!/bin/sh\necho fired > "%s"\n' % fired)
+    hook.chmod(0o755)
+    git(repo, 'config', 'core.hooksPath', 'tools/hooks')
+    (tree / 'src' / 'app.txt').write_text('value = 1\n')
+    git(tree, 'add', '--', 'src/app.txt')  # control: plain Git with this configuration runs the hook
+    assert fired.exists()
+    git(tree, 'reset', '--quiet', '--', 'src/app.txt')
+    fired.unlink()
+    worktree.export(str(tree), base)
+    worktree.check_config(str(tree))
+    assert not fired.exists()
+
+
+def test_the_git_configuration_is_checked_again_when_the_worker_starts(linked, tmp_path, monkeypatch, capsys):
+    repo, tree, profile = linked
+    stub = _stub_agent(tmp_path, "echo 'value = 1' > src/app.txt")
+    monkeypatch.setattr(agy, 'find_agy', lambda *_: str(stub))
+    monkeypatch.setattr(shell_sandbox, 'shell_preflight', lambda **kw: 'agy 1.6.1')
+    monkeypatch.setattr(shell_sandbox, 'shell_command', lambda argv, **kw: argv)
+    real_prepare = worktree.prepare
+
+    def prepare_then_change(path):
+        info = real_prepare(path)
+        git(repo, 'config', 'credential.helper', 'store')  # changed after the job was created
+        return info
+    monkeypatch.setattr(worktree, 'prepare', prepare_then_change)
+    assert _start(tree, profile) == config.EXIT_REFUSED
+    job, = (tmp_path / 'store' / 'implement').iterdir()
+    assert 'refused for shell mode' in implement._status(job)['detail']
+    assert (tree / 'src' / 'app.txt').read_text() == 'value = 0\n'  # the turn never ran
+
+
+PLANT = ("mkdir -p build/node_modules/.bin build/pkg; printf '#!/bin/sh\\n' > build/node_modules/.bin/tool; "
+         "chmod 755 build/node_modules/.bin/tool; echo note > build/pkg/AGENTS.md\necho 'value = 1' > src/app.txt")
+
+
+@pytest.mark.parametrize('exit_code', [0, 7])
+def test_refused_entries_block_resume_and_apply_and_are_never_swallowed(linked, tmp_path, monkeypatch, capsys,
+                                                                       exit_code):
+    _, tree, _ = linked
+    code, job = _run_job(linked, tmp_path, monkeypatch, PLANT + ('\nexit %d' % exit_code if exit_code else ''),
+                         False)
+    status = implement._status(job)
+    assert code == config.EXIT_REFUSED and status['phase'] == 'failed', capsys.readouterr().err
+    assert len(status['worktree_refused']) == 2 and 'patch_sha256' not in status
+    state = json.loads((job / 'state.json').read_text())
+    assert (job / state['inventory_file']).is_file()  # the first turn's inventory is kept for every later turn
+    _stub_agent(tmp_path, ':')  # a second turn that changes nothing must not launder the first one
+    assert main(['jobs', 'resume', job.name, '--foreground']) != 0
+    assert 'untrusted' in capsys.readouterr().err
+    assert implement._status(job)['phase'] == 'failed'
+    assert (tree / 'build' / 'node_modules' / '.bin' / 'tool').exists()
+
+
+def test_a_later_turn_compares_against_the_first_inventory(linked, tmp_path, monkeypatch, capsys):
+    _, tree, _ = linked
+    code, job = _run_job(linked, tmp_path, monkeypatch, "echo 'value = 1' > src/app.txt\nexit 7", False)
+    assert code != 0 and implement._status(job)['phase'] == 'failed'
+    (tree / 'build' / 'bin').mkdir(parents=True)  # as if left between the turns
+    (tree / 'build' / 'bin' / 'run').write_text('#!/bin/sh\n')
+    (tree / 'build' / 'bin' / 'run').chmod(0o755)
+    _stub_agent(tmp_path, ':')
+    assert main(['jobs', 'resume', job.name, '--foreground']) == config.EXIT_REFUSED
+    assert implement._status(job)['worktree_refused'] == ['build/bin/run (an executable file)']
+
+
+@darwin_only
+def test_darwin_a_pid_hopping_process_is_detected_in_one_of_several_passes(linked, tmp_path):
+    repo, tree, profile = linked
+    marker, other = tmp_path / 'run.marker', tmp_path / 'run.marker.other'
+    marker.write_text('')
+    other.write_text('')
+    git_dirs = sorted({os.path.realpath(repo / '.git'),
+                       os.path.realpath(git(tree, 'rev-parse', '--absolute-git-dir').stdout.decode().strip())})
+    # Forks a fresh PID every few milliseconds for two seconds, then ends by itself; this test signals nothing.
+    program = ('import os, time\nfor fd in (0, 1, 2): os.close(fd)\nend = time.time() + 2\n'
+               'while time.time() < end:\n    if os.fork(): os._exit(0)\n    time.sleep(0.003)\n')
+    command = shell_sandbox.shell_command(['/usr/bin/python3', '-c', program], worktree=str(tree), git_dirs=git_dirs,
+                                          profile=str(profile), marker=str(marker))
+    since = int(time.time() * 1_000_000) - 1_000
+    subprocess.run(command, cwd=tree, env={}, timeout=30)
+    assert shell_processes.detached(str(marker), str(other), since) != []
+    time.sleep(2.2)
+    assert shell_processes.detached(str(marker), str(other), since) == []
+
+
+def test_read_only_paths_are_never_executable_and_the_worktree_maps_code_only_with_worktree_exec(tmp_path):
+    data = tmp_path / 'data'
+    data.mkdir()
+    rules = _policy(tmp_path, read_only=[str(data)]).splitlines()
+    assert not any(str(data) in rule for rule in rules if 'process-exec' in rule or 'file-map-executable' in rule)
+    assert not any(str(tmp_path / 'wt') in rule for rule in rules if 'file-map-executable' in rule)
+    opted = _policy(tmp_path, worktree_exec=True).splitlines()
+    assert '(allow file-map-executable (subpath "%s"))' % (tmp_path / 'wt') in opted
+
+
+@darwin_only
+def test_darwin_a_read_only_program_does_not_run(linked, tmp_path):
+    tools = tmp_path / 'readonly-tools'
+    tools.mkdir()
+    (tools / 'tool').write_text('#!/bin/sh\necho ran\n')
+    (tools / 'tool').chmod(0o755)
+    script = '"$1/tool" 2>/dev/null || echo denied; cat "$1/tool" >/dev/null && echo readable'
+    assert _sandboxed(linked, script, tools, read_only=[str(tools)])[1] == ['denied', 'readable']
+
+
+def test_script_changes_in_ignored_paths_are_always_listed():
+    before = {}
+    after = {'build/f%02d.txt' % number: (0o100000, 0o644, 1, 1, 1, number) for number in range(30)}
+    after['build/zz/evil.js'] = (0o100000, 0o644, 1, 1, 1, 99)
+    refused, reported, total = worktree_scan.changes(before, after, set())
+    assert not refused and total == 31 and len(reported) == 21 and 'build/zz/evil.js' in reported
+    many = {'build/s%03d.py' % number: (0o100000, 0o644, 1, 1, 1, number) for number in range(250)}
+    refused, _, _ = worktree_scan.changes({}, many, set())
+    assert refused and 'more than 200' in refused[-1]
