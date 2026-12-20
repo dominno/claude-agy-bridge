@@ -218,10 +218,14 @@ agy-bridge jobs start --worktree "$PWD/../project-task" --shell \
 - **Where it works.** AGY's working directory is the worktree itself (no copy, no file or size limits). The
   worktree must be a clean linked worktree (`git worktree add`): no staged, unstaged or untracked changes, so the
   job's diff holds only the agent's work. The main checkout is refused. The shell can read the repository's Git
-  configuration, so it may not carry anything secret or anything that runs a program: user information in any URL
-  (a remote, `url.*.insteadOf`, a proxy), `include.*` or `includeIf.*`, `credential.*`, `http.*.extraHeader`,
+  configuration, so it may not carry anything secret or anything that runs a program: user information in a URL
+  (a remote, `url.*.insteadOf`, a proxy; an SSH user name alone such as `ssh://git@host` is fine), a credential in
+  a URL query (`?access_token=`, `?sig=`), `include.*` or `includeIf.*`, `credential.*`, `http.*.extraHeader`,
   `http.*.cookieFile`, `http.*.sslKey`/`sslCert`, `core.sshCommand`, `core.askPass` or a `filter.*` driver (the
-  export would run it on agent-written files).
+  export would run it on agent-written files). The check runs when the job is created, again when each turn starts,
+  before each export and at `jobs apply`. Every Git command the bridge runs on the host has hooks and fsmonitor
+  switched off (`-c core.hooksPath=/dev/null -c core.fsmonitor=false`), so a hook the agent writes into a folder
+  that `core.hooksPath` names never runs, and diffs never run external diff or textconv programs.
 - **What AGY may do.** Edit files and run commands. Its session settings allow the `command` tool and still deny
   URL tools, MCP and `unsandboxed`. `--file`, `--glob`, `--check` and `--gemini-api-key` are refused in shell mode
   (commands would see an API key; use a signed-in profile). `--write-dir` still limits where changes may be; the
@@ -246,14 +250,20 @@ agy-bridge jobs start --worktree "$PWD/../project-task" --shell \
 - **Ignored paths.** The bridge inventories the whole worktree, ignored paths included, before the turn and compares
   it after the turn. Outside the reviewed diff, any new or changed `.git` entry, agent customization path (also one
   built elsewhere and moved in), symbolic link, executable or set-ID file fails the job (`worktree_refused` in
-  `jobs show`). Other ignored-path changes (build output, caches) are listed in `ignored_changes` and
-  `ignored_changes_total`; they are not in the patch.
+  `jobs show`). Other ignored-path changes (build output, caches) are listed in `ignored_changes` (the first 20,
+  plus every changed script or library file such as `.js`, `.py`, `.sh`, `.so`; more than 200 of those fail the
+  job) and counted in `ignored_changes_total`; they are not in the patch. The inventory is taken once, before the
+  first turn, and kept in the job folder: every later turn (`jobs resume`) is compared with it, so a second turn
+  cannot launder what the first one left. A job with `worktree_refused` or `worktree_untrusted` cannot be resumed
+  or applied; discard that worktree. A refusal also wins when the turn itself failed or timed out.
 - **Processes.** During the turn the bridge records the process tree it started (its children and their children,
   by parent, user and start time). After the turn it stops the recorded processes that still run and fails the job
   when one cannot be stopped. It never signals a process it has not recorded. A process that left the tree before
   it was recorded (fork, `setsid`, fork) is found by the turn's own sandbox policy and is not signalled: the job
   fails closed (`failure_kind: survivor_untrusted`, `worktree_untrusted: true`). Discard that worktree and start
-  again in a fresh one. `jobs apply` repeats the check, and the export, just before it marks the job `applied`.
+  again in a fresh one. A recorded process counts as a parent only while it still runs with its recorded start
+  time, so a reused PID never makes an unrelated process look like the job's. The detection takes several passes
+  over the process table, so a process that keeps forking new PIDs is caught. `jobs apply` repeats the check, and the export, just before it marks the job `applied`.
 - **Platform.** macOS with `/usr/bin/sandbox-exec` only; Linux refuses shell mode for now. Do not pass AGY's own
   `--sandbox` flag: a nested `sandbox-exec` is denied by the policy.
 
@@ -268,10 +278,12 @@ The policy is default-deny, like the snapshot agent policy ([threat model](THREA
   `git log` work and `git add`, `commit` or `stash` fail), the operating system libraries, the toolchain and the
   configured read-only paths. Nothing else in your home folder is readable.
 - **Programs**: the operating system tools (`/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`, `/usr/libexec`), the system Git
-  (Command Line Tools or Xcode), the configured toolchain and the programs in the configured read-only paths. A
-  program in the worktree or the profile does not run by default (a program the agent writes, or a copy of a system
-  binary); scripts there still run through their interpreter (`bash script.sh`, `node script.js`,
-  `python3 -m pytest`). The owner can allow the worktree with `worktree_exec` (below). Denied even there: `security`, `ssh`, `scp`, `sftp`, `ssh-add`, `ssh-agent`, `osascript`,
+  (Command Line Tools or Xcode) and the configured toolchain. Read-only paths are read, never run, and their
+  libraries are never loaded as code. A program in the worktree or the profile does not run by default (a program
+  the agent writes, or a copy of a system binary), and no file there is mapped as code (a native module in the
+  worktree, such as a `.node` addon or a `.so` extension, does not load); scripts there still run through their
+  interpreter (`bash script.sh`, `node script.js`, `python3 -m pytest`). The owner can allow both with
+  `worktree_exec` (below). Denied even there: `security`, `ssh`, `scp`, `sftp`, `ssh-add`, `ssh-agent`, `osascript`,
   `open`, `sudo`, `su`, `launchctl`, `sandbox-exec`, every `git-credential-*` helper and `git-remote-http(s)`.
 - **Always denied** (after every allowance): `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.gemini`, `~/.config`, `~/.claude`,
   `~/.codex`, `~/.docker`, `~/.kube`, `~/.netrc`, `~/.npmrc`, `~/.pypirc`, `~/.gitconfig`, `~/.git-credentials`,
@@ -313,8 +325,9 @@ untrusted input to a shell-mode agent, so a file inside it must not widen the sa
   folder itself (`/Users/me/.nvm/versions/node/v22.11.0`, not its `bin/node`, when its `lib/` is needed). The
   entry's `bin` comes first on `PATH`. A virtual environment also allows the interpreter installation its
   `bin/python` resolves to.
-- `read_only` entries are extra paths the shell may read (and run programs from), for example dependencies a linked
-  worktree reaches through a symbolic link into the main checkout.
+- `read_only` entries are extra paths the shell may only read, for example dependencies a linked worktree reaches
+  through a symbolic link into the main checkout. Their programs do not run and their native libraries do not
+  load; put a folder whose programs or native modules are needed in `toolchain` instead.
 - `repositories` keys are main checkouts; their entries apply to every linked worktree of that repository.
 - `worktree_exec` (default `false`, top level or per repository) lets the shell run programs from the worktree
   itself. Keep it off unless a task needs it: on macOS 13 a copied system binary started from a writable folder

@@ -14,7 +14,9 @@
   names, links and executables left outside the diff fail the job. Only the turn's recorded process tree is ever
   signalled; a process that detached from it fails the job closed. Git configurations that could hold or fetch
   credentials (`include*`, `credential.*`, URL user information anywhere, cookie files, client keys,
-  `core.sshCommand`) are refused.
+  `core.sshCommand`) are refused. Host Git never runs hooks or fsmonitor. The first turn's inventory is kept for
+  every resumed turn, and refused or untrusted worktrees cannot be resumed or applied. Read-only paths are never
+  executable.
 
 - Honor exact owner-held R5 exceptions when `implement-apply` scans resulting files,
   using the job's source repository identity. Changed or additional unlisted matches
