@@ -16,7 +16,9 @@
   credentials (`include*`, `credential.*`, URL user information anywhere, cookie files, client keys,
   `core.sshCommand`) are refused. Host Git never runs hooks or fsmonitor. The first turn's inventory is kept for
   every resumed turn, and refused or untrusted worktrees cannot be resumed or applied. Read-only paths are never
-  executable.
+  executable. Repositories with submodules are refused, nested repositories are refused before host Git runs, the
+  Git configuration is checked against an allow-list, host Git has transports and submodule recursion off, and
+  every loadable file changed in an ignored path is listed (new `.pyc` files are refused).
 
 - Honor exact owner-held R5 exceptions when `implement-apply` scans resulting files,
   using the job's source repository identity. Changed or additional unlisted matches

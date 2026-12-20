@@ -218,14 +218,23 @@ agy-bridge jobs start --worktree "$PWD/../project-task" --shell \
 - **Where it works.** AGY's working directory is the worktree itself (no copy, no file or size limits). The
   worktree must be a clean linked worktree (`git worktree add`): no staged, unstaged or untracked changes, so the
   job's diff holds only the agent's work. The main checkout is refused. The shell can read the repository's Git
-  configuration, so it may not carry anything secret or anything that runs a program: user information in a URL
-  (a remote, `url.*.insteadOf`, a proxy; an SSH user name alone such as `ssh://git@host` is fine), a credential in
-  a URL query (`?access_token=`, `?sig=`), `include.*` or `includeIf.*`, `credential.*`, `http.*.extraHeader`,
-  `http.*.cookieFile`, `http.*.sslKey`/`sslCert`, `core.sshCommand`, `core.askPass` or a `filter.*` driver (the
-  export would run it on agent-written files). The check runs when the job is created, again when each turn starts,
-  before each export and at `jobs apply`. Every Git command the bridge runs on the host has hooks and fsmonitor
-  switched off (`-c core.hooksPath=/dev/null -c core.fsmonitor=false`), so a hook the agent writes into a folder
-  that `core.hooksPath` names never runs, and diffs never run external diff or textconv programs.
+  configuration, so it is checked against an allow-list. Accepted sections: `core`, `remote`, `branch`, `user`,
+  `extensions`, `gc`, `pull`, `push`, `fetch`, `init`, `worktree`, `pack`, `index`, `feature`, `color`, `advice`,
+  `rebase`, `merge`, `diff`, `status`, `log`, `commit`, `tag`, `rerere`, `alias`, `i18n`, `help`, `apply`, `blame`,
+  `column`, `url`, `http`, `lfs`, `safe`. Any other section is refused (`filter`, `include`, `includeIf`,
+  `credential`, `protocol`, `submodule`, `sendemail`, `gpg`, `difftool`, `mergetool`, `uploadpack`, a tool's own
+  section). Inside the accepted sections, refused: any key whose last part names a command, program, proxy, helper,
+  driver, password, token, secret, `uploadpack`, `receivepack`, `vcs`, `textconv`, `external`, a cookie file, an
+  extra header or a client key or certificate; `core.worktree`, `core.gitProxy`, `core.alternateRefsCommand`,
+  `core.sshCommand`, `core.askPass`, `remote.*.promisor`, `remote.*.partialCloneFilter`, `extensions.partialClone`,
+  `merge.*.driver` and `diff.*.command`/`textconv`. Also refused: user information in a URL (an SSH user name alone
+  such as `ssh://git@host` is fine) and any URL with a query string. The check runs when the job is created, again
+  when each turn starts, before each export and at `jobs apply`; a refused key is named without its credential.
+  Repositories with submodules (a gitlink or `.gitmodules` at the base commit) are refused: Git would run a second
+  Git inside each submodule with that repository's own configuration. Every Git command the bridge runs on the host
+  has hooks, fsmonitor, every transport (so no lazy fetch and no remote helper) and submodule recursion switched off
+  (`-c core.hooksPath=/dev/null -c core.fsmonitor=false -c protocol.allow=never -c submodule.recurse=false
+  -c diff.ignoreSubmodules=all`, `GIT_NO_LAZY_FETCH=1`), and diffs never run external diff or textconv programs.
 - **What AGY may do.** Edit files and run commands. Its session settings allow the `command` tool and still deny
   URL tools, MCP and `unsandboxed`. `--file`, `--glob`, `--check` and `--gemini-api-key` are refused in shell mode
   (commands would see an API key; use a signed-in profile). `--write-dir` still limits where changes may be; the
@@ -236,23 +245,32 @@ agy-bridge jobs start --worktree "$PWD/../project-task" --shell \
   symbolic links, nested repositories, terminal controls and invisible Unicode, key-shaped strings) and saved as
   `patch-<sha256>.diff`. `jobs patch` shows it. The changed files are already in the worktree: `jobs apply <id>
   --sha256 <hash>` only confirms that the worktree still holds exactly the reviewed diff and marks the job
-  `applied`; you commit in the worktree yourself.
-- **Run the checks on a fresh checkout of the reviewed diff, never in the agent's worktree.** The agent could leave
-  programs in ignored folders (`node_modules/.bin`, `.venv/bin`, `dist/`) that a check run there would execute
-  outside any sandbox. Make a new worktree at the base commit, `git apply` the reviewed `jobs patch <id> --raw`
-  there, run the checks, and only then `jobs apply` and commit:
+  `applied`. It does not make the agent's worktree safe to work in.
+- **Verify and commit on a fresh checkout of the reviewed diff, never in the agent's worktree.** The agent could
+  leave programs in ignored folders (`node_modules/.bin`, `.venv/bin`, `dist/`, `__pycache__`) or hooks that a
+  check, a build or a `git commit` run there would execute outside any sandbox. Make a new worktree at the base
+  commit, `git apply` the reviewed `jobs patch <id> --raw` there, run the checks, commit there, run
+  `jobs apply <id> --sha256 <hash>` to record the review, and then remove the agent's worktree:
 
   ```sh
-  git worktree add --detach ../check-task <base_commit>
-  agy-bridge jobs patch <id> --raw > /tmp/task.diff && git -C ../check-task apply /tmp/task.diff
-  (cd ../check-task && <the task's checks>)
+  git worktree add -b task-reviewed ../check-task <base_commit>
+  agy-bridge jobs patch <id> --raw > /tmp/task.diff && git -C ../check-task apply --index /tmp/task.diff
+  (cd ../check-task && <the task's checks>) && git -C ../check-task commit -m '<message>'
+  agy-bridge jobs apply <id> --sha256 <hash>
+  git worktree remove --force <agent worktree>
   ```
 - **Ignored paths.** The bridge inventories the whole worktree, ignored paths included, before the turn and compares
   it after the turn. Outside the reviewed diff, any new or changed `.git` entry, agent customization path (also one
   built elsewhere and moved in), symbolic link, executable or set-ID file fails the job (`worktree_refused` in
-  `jobs show`). Other ignored-path changes (build output, caches) are listed in `ignored_changes` (the first 20,
-  plus every changed script or library file such as `.js`, `.py`, `.sh`, `.so`; more than 200 of those fail the
-  job) and counted in `ignored_changes_total`; they are not in the patch. The inventory is taken once, before the
+  `jobs show`). New Python bytecode (`.pyc`) is refused too: the shell runs with `PYTHONDONTWRITEBYTECODE=1`,
+  so a bytecode file was written on purpose. Nested repositories (a `.git` moved in from elsewhere) are refused
+  before the bridge runs any Git command on the worktree, and a worktree that holds a nested repository before the
+  first turn is refused. Every other changed file in an ignored path that is not plainly inert data (`.txt`,
+  `.log`, `.md`, `.csv`, images, audio, video, `.map`) is always listed in `ignored_changes`, because something
+  could load or run it (scripts, libraries, `.json`, `.toml`, `.cfg`, a `Makefile`, an extensionless file a shell
+  could source); more than 500 of those fail the job. Inert files, new folders and removed entries are listed up to
+  20, and everything is counted in `ignored_changes_total`. None of it is in the patch. The scan runs even when the
+  export fails. The inventory is taken once, before the
   first turn, and kept in the job folder: every later turn (`jobs resume`) is compared with it, so a second turn
   cannot launder what the first one left. A job with `worktree_refused` or `worktree_untrusted` cannot be resumed
   or applied; discard that worktree. A refusal also wins when the turn itself failed or timed out.

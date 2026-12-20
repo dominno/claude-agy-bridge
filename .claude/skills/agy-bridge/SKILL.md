@@ -223,9 +223,9 @@ written into the worktree (unless the owner sets `worktree_exec`). Programs beyo
 2. Confirm with the user (plan, toolchain and the risk above), then submit with `--profile "<dedicated Antigravity home>"`
    added. `--file`, `--glob`, `--check` and `--gemini-api-key` are refused in this mode.
 3. Review `jobs patch <id> --raw` and `jobs show <id>` (`ignored_changes`, `worktree_refused`,
-   `worktree_untrusted`). Run the task's checks on a fresh checkout of the base commit with the reviewed diff
-   applied, never in the agent's worktree, and only then `jobs apply <id> --sha256 <reviewed hash>`: in shell mode
-   it only confirms the worktree still holds the reviewed diff. A job with `worktree_refused` or
+   `worktree_untrusted`). Apply the reviewed diff to a fresh checkout of the base commit, run the task's checks and
+   commit there, never in the agent's worktree (its ignored files and hooks are unreviewed), then record the review
+   with `jobs apply <id> --sha256 <reviewed hash>` and remove the agent's worktree. A job with `worktree_refused` or
    `worktree_untrusted` cannot be resumed or applied: discard that worktree and tell the user. The user (or you, when asked) commits in the worktree. Details: [shell mode](references/IMPLEMENT.md#shell-mode-work-in-a-git-worktree-with-commands-macos).
 
 ## jobs
