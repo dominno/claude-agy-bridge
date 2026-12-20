@@ -122,10 +122,10 @@ def git_executable():
     raise Error('Git is required for an implementation workspace')
 
 
-def run_git(args, cwd, env, data=b'', check=True):
+def run_git(args, cwd, env, data=b'', check=True, timeout=15):
     argv = [git_executable(), *args]
     try:
-        result = process.run(argv, cwd=cwd, env=env, input=data, capture_output=True, timeout=15)
+        result = process.run(argv, cwd=cwd, env=env, input=data, capture_output=True, timeout=timeout)
     except (process.TimeoutExpired, OSError) as exc:
         raise Error('Git could not complete a workspace operation') from exc
     if check and result.returncode:
