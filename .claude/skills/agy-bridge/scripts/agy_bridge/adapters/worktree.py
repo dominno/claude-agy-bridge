@@ -35,11 +35,19 @@ _SECTIONS = ('core', 'remote', 'branch', 'user', 'extensions', 'gc', 'pull', 'pu
 # Inside those sections, a key whose last part names a program, a proxy, a helper, a driver or a secret is refused.
 _NAMED = re.compile(r'(command|cmd|program|proxy|helper|driver|pass|password|passwd|token|secret|askpass|'
                     r'uploadpack|receivepack|vcs|textconv|external|cookiefile|extraheader|sslkey|sslcert|'
-                    r'sslcertpasswordprotected)$')
+                    r'sslcertpasswordprotected|hook)$')
 # And these, by full name: they run a program, move the work tree or fetch on their own.
 _KEYS = re.compile(r'core\.(worktree|gitproxy|alternaterefscommand|alternaterefsprefixes|sshcommand|askpass|'
                    r'fsmonitorhookversion)|remote\..+\.(promisor|partialclonefilter)|extensions\.partialclone|'
-                   r'merge\..+\.(driver|name)|diff\..+\.(command|textconv|cachetextconv)')
+                   r'merge\..+\.(driver|name)|diff\..+\.(command|textconv|cachetextconv)|core\.(pager|editor)|'
+                   r'lfs\.(customtransfer\..+|standalonetransferagent)')
+# Settings that would hide a change from the export: a sparse checkout (git add -A skips paths outside it), file
+# modes ignored (a chmod +x on a tracked file would not show) and line-ending conversion (a CR-only rewrite would
+# not show). Each is accepted only with the value that keeps Git seeing every change.
+_SEEN = {'core.sparsecheckout': False, 'core.sparsecheckoutcone': False, 'index.sparse': False,
+         'core.filemode': True, 'core.autocrlf': False}
+# A remote helper that runs a command (ext::) or talks over file descriptors (fd::).
+_HELPER_URL = re.compile(r'(?<![a-z0-9+-])(ext|fd)::', re.IGNORECASE)
 
 
 class Error(config.UsageError):
@@ -61,7 +69,7 @@ def _config_refusal(listing):
     """The first local Git setting that could hand out credentials, read another config file or run a program on
     the host, else None. The sandbox can read the repository's Git configuration, so nothing secret may be in it."""
     for entry in listing.split(b'\0'):
-        key, _, value = entry.decode('utf-8', 'replace').partition('\n')
+        key, newline, value = entry.decode('utf-8', 'replace').partition('\n')
         key = key.lower()
         name = stage.printable(_QUERY_SECRET.sub('://<url>?<redacted>=', _USERINFO.sub('<url>@', key)))
         if _USERINFO.search(key) or _USERINFO.search(value):
@@ -75,7 +83,17 @@ def _config_refusal(listing):
                     'another file or hold a credential)' % name)
         if _NAMED.search(key.rsplit('.', 1)[-1]) or _KEYS.fullmatch(key):
             return '%s names a program, a proxy, a helper, a driver, a lazy fetch or a secret' % name
+        if _HELPER_URL.search(key) or _HELPER_URL.search(value):
+            return '%s names a remote helper that runs a command (ext:: or fd::)' % name
+        if key in _SEEN and _boolean(value if newline else 'true') is not _SEEN[key]:
+            return '%s would hide changes from the reviewed diff (sparse checkout, file modes or line endings)' % name
     return None
+
+
+def _boolean(value):
+    """Git's boolean spelling as True or False, None for anything else (such as autocrlf=input)."""
+    value = value.strip().lower()
+    return True if value in ('true', 'yes', 'on', '1') else False if value in ('false', 'no', 'off', '0', '') else None
 
 
 def prepare(path):
@@ -234,10 +252,20 @@ def nested_repositories(snapshot_value):
 def scan(root, base_commit, before, exported, extra_deny=()):
     """Compare the whole worktree (ignored paths included) with the `before` snapshot. Returns {'refused': [...],
     'reported': [...], 'reported_total': n}: what the Git export did not cover, refused or only reported."""
-    covered = tracked(root, base_commit) | set(exported or ())
-    for rel in list(covered):
+    after = snapshot(root)
+    exported = set(exported or ())
+    base_paths = tracked(root, base_commit)
+    for rel in list(base_paths):
+        parts = rel.split('/')
+        base_paths.update('/'.join(parts[:end]) for end in range(1, len(parts)))
+    covered = set(exported)
+    for rel in exported:
         parts = rel.split('/')
         covered.update('/'.join(parts[:end]) for end in range(1, len(parts)))
+    # A path tracked at the base counts as covered only while its type and mode are unchanged: a change Git did not
+    # export (a mode it was told to ignore, a path outside a sparse checkout) is then scanned like any other.
+    covered.update(rel for rel in base_paths
+                   if rel in before and rel in after and before[rel][:2] == after[rel][:2])
     deny = tuple(dict.fromkeys((*extra_deny, *workspace.EDIT_DENY)))
-    refused, reported, total = worktree_scan.changes(before, snapshot(root), covered, deny)
+    refused, reported, total = worktree_scan.changes(before, after, covered, deny)
     return {'refused': refused, 'reported': reported, 'reported_total': total}
