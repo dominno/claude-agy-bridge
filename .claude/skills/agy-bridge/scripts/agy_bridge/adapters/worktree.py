@@ -20,8 +20,13 @@ GIT_TIMEOUT_S = 300
 _OID = re.compile(rb'[0-9a-f]{40}|[0-9a-f]{64}')
 _RAW = re.compile(rb':([0-7]{6}) ([0-7]{6}) ([0-9a-f]+) ([0-9a-f]+) ([ADMT])')
 _KINDS = {b'A': 'added', b'D': 'deleted', b'M': 'modified', b'T': 'modified'}
-# user[:password]@ after a URL scheme, anywhere in a value or a key (url.<base>.insteadOf keys hold URLs).
-_USERINFO = re.compile(r'[a-z][a-z0-9+.-]*://[^/?#\s]*@', re.IGNORECASE)
+# User information after a URL scheme, anywhere in a value or a key (url.<base>.insteadOf keys hold URLs). An SSH
+# user name alone (ssh://git@host) is harmless; any user information in another scheme, or a password, is refused.
+_USERINFO = re.compile(r'(?<![a-z0-9+.-])(?!(?:ssh|git\+ssh|ssh\+git)://[^/?#\s:@]*@)[a-z][a-z0-9+.-]*://[^/?#\s]*@',
+                       re.IGNORECASE)
+# A credential in a URL query string (?access_token=..., &private_token=..., ?sig=...).
+_QUERY_SECRET = re.compile(r'://[^\s]*[?&][^=&#\s]*(token|key|secret|passw|auth|sig|credential)[^=&#\s]*=',
+                           re.IGNORECASE)
 _HTTP_SECRETS = ('extraheader', 'cookiefile', 'sslkey', 'sslcert', 'sslcertpasswordprotected', 'proxysslkey',
                  'proxysslcert')
 
@@ -33,7 +38,7 @@ class Error(config.UsageError):
 def _git(args, root, home, **kwargs):
     env = workspace.git_env(home)
     env.update(kwargs.pop('env', {}))
-    fixed = ['-c', 'core.fsmonitor=false', '-c', 'core.quotepath=off']
+    fixed = ['-c', 'core.quotepath=off']  # hooks and fsmonitor are off for every host Git call (workspace.run_git)
     return workspace.run_git(fixed + list(args), root, env, timeout=GIT_TIMEOUT_S, **kwargs)
 
 
@@ -47,9 +52,11 @@ def _config_refusal(listing):
     for entry in listing.split(b'\0'):
         key, _, value = entry.decode('utf-8', 'replace').partition('\n')
         key = key.lower()
-        name = stage.printable(_USERINFO.sub('<url with user information>', key))
+        name = stage.printable(_QUERY_SECRET.sub('://<url>?<redacted>=', _USERINFO.sub('<url>@', key)))
         if _USERINFO.search(key) or _USERINFO.search(value):
             return '%s carries user information in a URL (a token or password)' % name
+        if _QUERY_SECRET.search(key) or _QUERY_SECRET.search(value):
+            return '%s carries a credential in a URL query' % name
         if key.startswith(('include.', 'includeif.')):
             return '%s includes another configuration file' % name
         if key.startswith('credential.') or key.startswith('http.') and key.rsplit('.', 1)[-1] in _HTTP_SECRETS:
@@ -74,9 +81,7 @@ def prepare(path):
         if git_dir == common:
             raise Error('--worktree must be a linked worktree (git worktree add), not the main checkout')
         base = _line(_git(['rev-parse', '--verify', 'HEAD'], root, home))
-        refusal = _config_refusal(_git(['config', '--list', '-z'], root, home).stdout)
-        if refusal:
-            raise Error('the repository Git configuration is refused for shell mode: ' + refusal)
+        _check_config(root, home)
         status = _git(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none'],
                       root, home).stdout
         if status:
@@ -87,6 +92,18 @@ def prepare(path):
     return {'root': root, 'git_dirs': sorted({git_dir, common}), 'base_commit': base,
             'repository': os.path.realpath(r5_allow.repository(root)),
             'extra_deny': tuple(dict.fromkeys((*config.load_extra_deny(root), *workspace.EDIT_DENY)))}
+
+
+def _check_config(root, home):
+    refusal = _config_refusal(_git(['config', '--list', '-z'], root, home).stdout)
+    if refusal:
+        raise Error('the repository Git configuration is refused for shell mode: ' + refusal)
+
+
+def check_config(root):
+    """Refuse the job when the repository's Git configuration now holds a credential or names a program."""
+    with tempfile.TemporaryDirectory(prefix='agy-worktree-git-') as home:
+        _check_config(root, home)
 
 
 def head(root):

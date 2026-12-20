@@ -122,8 +122,13 @@ def git_executable():
     raise Error('Git is required for an implementation workspace')
 
 
+# Host Git never runs a program named by repository configuration: no hooks (core.hooksPath, which a repository
+# can point at files an agent wrote) and no fsmonitor daemon. -c reaches Git's own child processes too.
+NO_PROGRAMS = ('-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false')
+
+
 def run_git(args, cwd, env, data=b'', check=True, timeout=15):
-    argv = [git_executable(), *args]
+    argv = [git_executable(), *NO_PROGRAMS, *args]
     try:
         result = process.run(argv, cwd=cwd, env=env, input=data, capture_output=True, timeout=timeout)
     except (process.TimeoutExpired, OSError) as exc:
