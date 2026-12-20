@@ -24,11 +24,22 @@ _KINDS = {b'A': 'added', b'D': 'deleted', b'M': 'modified', b'T': 'modified'}
 # user name alone (ssh://git@host) is harmless; any user information in another scheme, or a password, is refused.
 _USERINFO = re.compile(r'(?<![a-z0-9+.-])(?!(?:ssh|git\+ssh|ssh\+git)://[^/?#\s:@]*@)[a-z][a-z0-9+.-]*://[^/?#\s]*@',
                        re.IGNORECASE)
-# A credential in a URL query string (?access_token=..., &private_token=..., ?sig=...).
-_QUERY_SECRET = re.compile(r'://[^\s]*[?&][^=&#\s]*(token|key|secret|passw|auth|sig|credential)[^=&#\s]*=',
-                           re.IGNORECASE)
-_HTTP_SECRETS = ('extraheader', 'cookiefile', 'sslkey', 'sslcert', 'sslcertpasswordprotected', 'proxysslkey',
-                 'proxysslcert')
+# Any query parameter in a URL (a credential can hide under a short name such as ?t=).
+_QUERY_SECRET = re.compile(r'[a-z][a-z0-9+.-]*://[^\s?#]*\?[^\s#]*=', re.IGNORECASE)
+# The configuration sections the bridge tolerates: everything else (filter, include, includeIf, credential,
+# protocol, sendemail, gpg, submodule, difftool, mergetool, uploadpack, receive, an unknown tool's section, ...)
+# is refused, because a section the bridge does not know may name a program or hold a secret.
+_SECTIONS = ('core', 'remote', 'branch', 'user', 'extensions', 'gc', 'pull', 'push', 'fetch', 'init', 'worktree',
+             'pack', 'index', 'feature', 'color', 'advice', 'rebase', 'merge', 'diff', 'status', 'log', 'commit',
+             'tag', 'rerere', 'alias', 'i18n', 'help', 'apply', 'blame', 'column', 'url', 'http', 'lfs', 'safe')
+# Inside those sections, a key whose last part names a program, a proxy, a helper, a driver or a secret is refused.
+_NAMED = re.compile(r'(command|cmd|program|proxy|helper|driver|pass|password|passwd|token|secret|askpass|'
+                    r'uploadpack|receivepack|vcs|textconv|external|cookiefile|extraheader|sslkey|sslcert|'
+                    r'sslcertpasswordprotected)$')
+# And these, by full name: they run a program, move the work tree or fetch on their own.
+_KEYS = re.compile(r'core\.(worktree|gitproxy|alternaterefscommand|alternaterefsprefixes|sshcommand|askpass|'
+                   r'fsmonitorhookversion)|remote\..+\.(promisor|partialclonefilter)|extensions\.partialclone|'
+                   r'merge\..+\.(driver|name)|diff\..+\.(command|textconv|cachetextconv)')
 
 
 class Error(config.UsageError):
@@ -56,13 +67,14 @@ def _config_refusal(listing):
         if _USERINFO.search(key) or _USERINFO.search(value):
             return '%s carries user information in a URL (a token or password)' % name
         if _QUERY_SECRET.search(key) or _QUERY_SECRET.search(value):
-            return '%s carries a credential in a URL query' % name
-        if key.startswith(('include.', 'includeif.')):
-            return '%s includes another configuration file' % name
-        if key.startswith('credential.') or key.startswith('http.') and key.rsplit('.', 1)[-1] in _HTTP_SECRETS:
-            return '%s configures credentials, cookies, a client key or an extra header' % name
-        if key in ('core.sshcommand', 'core.askpass') or re.fullmatch(r'filter\..+\.(clean|smudge|process)', key):
-            return '%s names a program that would run on the host' % name
+            return '%s carries a query string in a URL (it may hold a credential)' % name
+        if not key:
+            continue
+        if key.split('.', 1)[0] not in _SECTIONS:
+            return ('%s is in a configuration section shell mode does not accept (it may name a program, include '
+                    'another file or hold a credential)' % name)
+        if _NAMED.search(key.rsplit('.', 1)[-1]) or _KEYS.fullmatch(key):
+            return '%s names a program, a proxy, a helper, a driver, a lazy fetch or a secret' % name
     return None
 
 
@@ -82,7 +94,9 @@ def prepare(path):
             raise Error('--worktree must be a linked worktree (git worktree add), not the main checkout')
         base = _line(_git(['rev-parse', '--verify', 'HEAD'], root, home))
         _check_config(root, home)
-        status = _git(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none'],
+        if _OID.fullmatch(base.encode('ascii', 'replace')):
+            _refuse_submodules(root, home, base)
+        status = _git(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=all'],
                       root, home).stdout
         if status:
             raise Error('--worktree has uncommitted or untracked changes; commit or stash them first so the '
@@ -94,8 +108,26 @@ def prepare(path):
             'extra_deny': tuple(dict.fromkeys((*config.load_extra_deny(root), *workspace.EDIT_DENY)))}
 
 
+def _refuse_submodules(root, home, base):
+    """Shell mode does not take repositories with submodules: Git would run a second Git inside each one, with
+    that repository's own configuration (filters, hooks) on the host."""
+    listing = _git(['ls-tree', '-r', '-z', '--full-tree', base], root, home).stdout
+    for entry in listing.split(b'\0'):
+        meta, _, path = entry.partition(b'\t')
+        name = path.decode('utf-8', 'surrogateescape')
+        if meta.startswith(b'160000 ') or name == '.gitmodules' or name.endswith('/.gitmodules'):
+            raise Error('the repository has submodules (%s); shell mode accepts only repositories without them'
+                        % stage.printable(name))
+
+
+def _repository_config(root, home):
+    """The configuration Git reads for this worktree, without the bridge's own command-line settings."""
+    parts = _git(['config', '--list', '-z', '--show-scope'], root, home).stdout.split(b'\0')
+    return b'\0'.join(entry for scope, entry in zip(parts[0::2], parts[1::2]) if scope != b'command')
+
+
 def _check_config(root, home):
-    refusal = _config_refusal(_git(['config', '--list', '-z'], root, home).stdout)
+    refusal = _config_refusal(_repository_config(root, home))
     if refusal:
         raise Error('the repository Git configuration is refused for shell mode: ' + refusal)
 
@@ -189,10 +221,20 @@ def tracked(root, base_commit):
     return {item.decode('utf-8', 'surrogateescape') for item in listing.split(b'\0') if item}
 
 
+def prescan(root, before):
+    """Refusals found without running Git: nested repositories new or changed since `before`."""
+    return worktree_scan.nested_git(before, snapshot(root))
+
+
+def nested_repositories(snapshot_value):
+    """Nested `.git` entries in a snapshot (the worktree's own top-level `.git` excepted)."""
+    return worktree_scan.nested_git({}, {rel: value for rel, value in snapshot_value.items() if rel != '.git'})
+
+
 def scan(root, base_commit, before, exported, extra_deny=()):
     """Compare the whole worktree (ignored paths included) with the `before` snapshot. Returns {'refused': [...],
     'reported': [...], 'reported_total': n}: what the Git export did not cover, refused or only reported."""
-    covered = tracked(root, base_commit) | set(exported)
+    covered = tracked(root, base_commit) | set(exported or ())
     for rel in list(covered):
         parts = rel.split('/')
         covered.update('/'.join(parts[:end]) for end in range(1, len(parts)))

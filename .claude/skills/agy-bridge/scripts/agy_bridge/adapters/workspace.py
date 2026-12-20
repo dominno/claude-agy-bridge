@@ -123,12 +123,15 @@ def git_executable():
 
 
 # Host Git never runs a program named by repository configuration: no hooks (core.hooksPath, which a repository
-# can point at files an agent wrote) and no fsmonitor daemon. -c reaches Git's own child processes too.
-NO_PROGRAMS = ('-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false')
+# can point at files an agent wrote), no fsmonitor daemon, no transport (so no lazy fetch of a partial clone and no
+# remote helper) and no recursion into submodules. -c reaches Git's own child processes too.
+NO_PROGRAMS = ('-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never',
+               '-c', 'submodule.recurse=false', '-c', 'diff.ignoreSubmodules=all')
 
 
 def run_git(args, cwd, env, data=b'', check=True, timeout=15):
     argv = [git_executable(), *NO_PROGRAMS, *args]
+    env = dict(env, GIT_NO_LAZY_FETCH='1')
     try:
         result = process.run(argv, cwd=cwd, env=env, input=data, capture_output=True, timeout=timeout)
     except (process.TimeoutExpired, OSError) as exc:
