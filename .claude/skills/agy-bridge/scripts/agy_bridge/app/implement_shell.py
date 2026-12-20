@@ -26,7 +26,7 @@ import time
 import uuid
 import zlib
 
-from ..core import config, shell_config
+from ..core import config, shell_config, stage
 from ..port import edit_sandbox, job_store, model_runner, safety, shell_sandbox
 from ..port import worktree as worktree_port
 from . import implement_work
@@ -186,13 +186,23 @@ def _refuse(state, refused):
                               + '; '.join(refused[:5]))
 
 
+def _inventoried(state, scan):
+    """Run a worktree scan; a scan that cannot finish (an unreadable folder, too many entries) refuses the job."""
+    try:
+        return scan()
+    except (config.UsageError, OSError) as exc:
+        reason = 'the worktree could not be scanned: %s' % stage.printable(str(exc))
+        state['worktree_refused'] = [reason[:300]]
+        raise WorktreeRefused(reason) from None
+
+
 def _save(job, state, before=None, tracker=None):
     """Stop the turn, then, in this order: nested repositories (no Git yet), the Git configuration, the export,
     and the whole-worktree scan. The scan runs even when the export failed, so its refusal is never skipped."""
     _stop_turn(job, state, tracker)
     worktree = worktree_port.use()
     if before is not None:
-        _refuse(state, worktree.prescan(state['worktree'], before))
+        _refuse(state, _inventoried(state, lambda: worktree.prescan(state['worktree'], before)))
     worktree.check_config(state['worktree'])
     try:
         changes, failure = _export(state), None
@@ -200,7 +210,8 @@ def _save(job, state, before=None, tracker=None):
         changes, failure = None, exc
     if before is not None:
         exported = [path for _, path in changes.paths] if changes is not None else None
-        found = worktree.scan(state['worktree'], state['base_commit'], before, exported, state['extra_deny'])
+        found = _inventoried(state, lambda: worktree.scan(state['worktree'], state['base_commit'], before, exported,
+                                                          state['extra_deny']))
         state.update(ignored_changes=found['reported'], ignored_changes_total=found['reported_total'])
         _refuse(state, found['refused'])
     if failure is not None:

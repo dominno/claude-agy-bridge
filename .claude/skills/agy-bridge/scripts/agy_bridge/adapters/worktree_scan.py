@@ -23,12 +23,15 @@ REPORT_LIMIT = 20
 # LISTED_LIMIT of them refuse the job. Python bytecode is refused outright: the shell runs with
 # PYTHONDONTWRITEBYTECODE=1, so a new .pyc was written on purpose, and Python would load it next to its source.
 INERT_SUFFIXES = ('.txt', '.log', '.md', '.csv', '.tsv', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.bmp',
-                  '.pdf', '.mp3', '.mp4', '.wav', '.mov', '.map', '.out', '.err')
+                  '.pdf', '.mp3', '.mp4', '.wav', '.mov', '.map', '.err')
+# Names with an inert suffix that build tools or installers still read.
+LOADABLE_NAMES = ('cmakelists.txt', 'requirements*.txt', 'constraints*.txt', '*.cmake.txt')
 LISTED_LIMIT = 500
 
 
 class Error(config.UsageError):
-    pass
+    """The worktree could not be inventoried: the job is refused, never only failed."""
+    fatal = True
 
 
 def snapshot(root):
@@ -111,7 +114,7 @@ def changes(before, after, covered, deny=()):
             refusals.append('%s (%s)' % (stage.printable(rel), reason))
             continue
         total += 1
-        loadable = new is not None and new[0] != stat.S_IFDIR and not rel.lower().endswith(INERT_SUFFIXES)
+        loadable = new is not None and new[0] != stat.S_IFDIR and _loadable(rel)
         if loadable:
             listed += 1
         if loadable or total - listed <= REPORT_LIMIT:
@@ -120,6 +123,11 @@ def changes(before, after, covered, deny=()):
             refusals.append('more than %d files that could be loaded or run changed in ignored paths' % LISTED_LIMIT)
             break
     return refusals, reported, total
+
+
+def _loadable(rel):
+    name = rel.lower().rsplit('/', 1)[-1]
+    return not name.endswith(INERT_SUFFIXES) or any(fnmatch.fnmatchcase(name, pattern) for pattern in LOADABLE_NAMES)
 
 
 def nested_git(before, after):
