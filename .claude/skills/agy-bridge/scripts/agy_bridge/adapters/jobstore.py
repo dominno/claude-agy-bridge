@@ -24,7 +24,7 @@ _READ_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _SUMMARY = ('job_id', 'phase', 'repository', 'created_at', 'started_at', 'updated_at', 'attempt', 'last_agy_activity_at',
             'bridge_exit', 'check_inputs_changed')
 _PUBLIC = _SUMMARY + ('base_commit', 'conversation_id', 'detail', 'baseline_check_exit', 'check_exit',
-                      'changes', 'patch_sha256', 'failure_kind')
+                      'changes', 'patch_sha256', 'failure_kind', 'mode')
 
 
 def _private(fd):
@@ -170,11 +170,24 @@ def load(job):
         value = state.get(name)
         if type(value) is not int or not 1 <= value <= limit:
             raise InvalidState('invalid implementation time budget')
+    if state.get('mode') == 'worktree':
+        _check_worktree_state(state)
+        return state
     manifest = state.get('manifest')
     if not isinstance(manifest, list) or not manifest or any(not isinstance(entry, dict) or
             not isinstance(entry.get('path'), str) for entry in manifest):
         raise InvalidState('invalid implementation job manifest')
     return state
+
+
+def _check_worktree_state(state):
+    """A shell-mode job (implement --worktree --shell): a worktree instead of a snapshot manifest."""
+    paths = [state.get('worktree'), state.get('owner_repository'), *(state.get('git_dirs') or [None])]
+    lists = [state.get(name) for name in ('git_dirs', 'toolchain', 'read_only')]
+    if (state.get('manifest') != [] or not all(_is_path(path) for path in paths) or state['worktree'] !=
+            state['repository'] or not all(_is_string_list(value) for value in lists) or state.get('check') is not None
+            or state.get('use_api_key') or not isinstance(state.get('base_commit'), str)):
+        raise InvalidState('invalid shell-mode job settings')
 
 
 @contextlib.contextmanager

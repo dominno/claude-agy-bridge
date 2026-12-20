@@ -273,12 +273,13 @@ def _turn(run, work, agent, attempt, feedback):
                                            private_paths=agent.private_paths)
 
 
-def _after_turn(run, work, result, last_changes):
-    """Save the candidate the turn left, then finish the job when the turn stopped it or changed nothing."""
+def _after_turn(run, work, result, last_changes, save=None):
+    """Save the candidate the turn left, then finish the job when the turn stopped it or changed nothing.
+    `save` replaces the snapshot export (shell mode exports the worktree diff)."""
     state = run.state
     stopped = result.exit_code or (config.EXIT_TIMEOUT if time.monotonic() >= run.deadline else 0)
     try:
-        last_changes = _save_candidate(run.job, state, work)
+        last_changes = save() if save is not None else _save_candidate(run.job, state, work)
     except (config.UsageError, OSError):
         if not stopped and not run.should_cancel():
             raise
@@ -329,27 +330,39 @@ def _work(job):
     state = job_store.use().load(job)
     started = time.monotonic()
     run = _Run(job, state, started + state['job_timeout_s'])
-    should_cancel = run.should_cancel
-    work = None
-    try:
-        if should_cancel():
+    holder = {}
+
+    def body():
+        if run.should_cancel():
             return _finish(job, state, 'canceled', 130)
-        work = workspace_port.use().load(job, state['manifest'], state['base_commit'], state['extra_deny'],
-                                         owner_repo=state['repository'])
+        work = holder['work'] = workspace_port.use().load(
+            job, state['manifest'], state['base_commit'], state['extra_deny'], owner_repo=state['repository'])
         original = workspace_port.use().export_diff(work)
         _validate_scope(state, (path for _, path in original.paths))
         agent = _prepare_agent(run, work)
         feedback = _baseline_check(run, work, original)
         feedback = _attempts(run, work, agent, feedback)
         return _verdict(run, feedback)
+
+    def save_partial():
+        if 'work' in holder:
+            _save_candidate(job, state, holder['work'])
+
+    return guarded(run, body, save_partial)
+
+
+def guarded(run, body, save_partial):
+    """Run a worker body and map every way it can end to a recorded phase and bridge exit code."""
+    job, state, should_cancel = run.job, run.state, run.should_cancel
+    try:
+        return body()
     except _Finished as finished:
         return finished.code
     except KeyboardInterrupt:
-        if work is not None:
-            try:
-                _save_candidate(job, state, work)
-            except (config.UsageError, OSError):
-                pass
+        try:
+            save_partial()
+        except (config.UsageError, OSError):
+            pass
         return _finish(job, state, 'canceled', 130)
     except model_runner.AgyMissing:
         return _finish(job, state, 'failed', config.EXIT_AGY_MISSING, 'AGY was not found on the trusted PATH')

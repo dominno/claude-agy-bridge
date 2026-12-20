@@ -19,7 +19,7 @@ from ..core.job_state import APPLY_PHASES, REVIEWABLE, SHA256, InvalidState
 from ..core.scan import scan_bytes
 from ..port import edit_sandbox, job_store, launcher, patch_apply, safety
 from ..port import workspace as workspace_port
-from . import implement_work
+from . import implement_shell, implement_work
 from .implement_work import MAX_PATCH, _finish, _tail, check_inputs_warning
 
 # The `jobs` subcommands that act on one job: (name, implement-<operation>, aliases, help). cli/parser_implement.py
@@ -83,6 +83,9 @@ def _check_argv(value):
 
 
 def _submit(args):
+    if args.worktree or args.shell or args.toolchain or args.read_only:
+        job = implement_shell.submit(args)
+        return 0 if job is None else _launch(job, args.foreground, initial=True)
     task = ' '.join(args.task).strip()
     if not task:
         raise config.UsageError('give the implementation task after "--"')
@@ -142,7 +145,7 @@ def _launch(job, foreground, initial=False):
         store.save(job, state)
         if foreground:
             print(json.dumps({'job_id': job.name, 'phase': 'queued'}), file=sys.stderr, flush=True)
-            return implement_work._work(job)
+            return _work(job)
         try:
             launcher.use().start_worker(['_implement-worker', job.name, str(fd)], pass_fds=(fd,))
         except OSError:
@@ -151,6 +154,13 @@ def _launch(job, foreground, initial=False):
         print(json.dumps({'job_id': job.name, 'phase': 'queued'}))
         return 0
 
+
+
+def _work(job):
+    """Run the worker for the job's mode: the snapshot (default) or shell mode in a worktree."""
+    if job_store.use().load(job).get('mode') == 'worktree':
+        return implement_shell.work(job)
+    return implement_work._work(job)
 
 
 def _status(job):
@@ -182,6 +192,10 @@ def _apply_job(job, reviewed_hash):
                                     'shasum -a 256)' % (state.get('patch_sha256'), job.name))
         patch = _read_patch(job, state)
         if state['phase'] == 'applied':
+            print(json.dumps({'job_id': job.name, 'phase': 'applied'}))
+            return 0
+        if state.get('mode') == 'worktree':
+            implement_shell.confirm(job, state)
             print(json.dumps({'job_id': job.name, 'phase': 'applied'}))
             return 0
         if state['phase'] != 'applying':
@@ -241,7 +255,7 @@ def dispatch(args):
             fcntl.flock(args.lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if job_store.use().load(job)['phase'] != 'queued':
                 raise config.UsageError('worker requires a queued job')
-            return implement_work._work(job)
+            return _work(job)
         if command == 'implement-resume':
             return _launch(job, args.foreground)
         if command == 'implement-status':

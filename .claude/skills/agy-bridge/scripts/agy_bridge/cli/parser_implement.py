@@ -18,6 +18,15 @@ def _start_arguments(parser):
     parser.add_argument('--check', metavar='JSON_ARGV', help='run this explicit argv in an offline sandbox')
     parser.add_argument('--turn-timeout', default='25m')
     parser.add_argument('--job-timeout', default='2h')
+    parser.add_argument('--worktree', metavar='PATH',
+                        help='shell mode: work directly in this existing linked git worktree (needs --shell; macOS)')
+    parser.add_argument('--shell', action='store_true',
+                        help='shell mode: let AGY run commands in --worktree under the shell sandbox policy')
+    parser.add_argument('--toolchain', action='append', default=[], metavar='PATH',
+                        help='shell mode: also allow running programs from this folder (owner list: '
+                             '~/.agy-bridge/shell.json); repeat as needed')
+    parser.add_argument('--read-only', action='append', default=[], metavar='PATH',
+                        help='shell mode: also allow reading this path; repeat as needed')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--foreground', action='store_true')
     parser.add_argument('task', nargs='*')
