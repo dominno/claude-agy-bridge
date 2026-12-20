@@ -112,7 +112,8 @@ def shell_policy(agy, *, worktree, profile, git_dirs, homes, toolchain=(), read_
                  worktree_exec=False):
     """The default-deny SBPL for one AGY process with a shell. Every path must be a validated real path.
 
-    Programs run from the toolchain and the read-only paths. The writable worktree is executable only with
+    Programs run only from the toolchain (read-only paths are read, never run or mapped as code). The writable
+    worktree is executable only with
     `worktree_exec` (owner opt-in): a program written by the agent there or in the profile never runs by default,
     and scripts run through their interpreter (`bash x.sh`, `node x.js`). `marker` is an existing file only this
     job's processes may stat; the bridge finds and stops every process of the job by it (sandbox_check)."""
@@ -124,7 +125,7 @@ def shell_policy(agy, *, worktree, profile, git_dirs, homes, toolchain=(), read_
              '(allow sysctl-read)', '(allow network*)', '(allow process-fork)', '(allow pseudo-tty)',
              '(allow mach-lookup (global-name "com.apple.system.logger") (global-name "com.apple.trustd.agent"))',
              _rule('allow process-exec', ['(literal %s)' % quote(agy)] + _subpaths(
-                 (*tools, *read_only, *((worktree,) if worktree_exec else ())))),
+                 (*tools, *((worktree,) if worktree_exec else ())))),
              '(allow file-read* file-map-executable (literal %s))' % quote(agy)]
     rules.append(_rule('allow file-read* file-map-executable', _subpaths(edit_macos.SYSTEM_READ + tuple(tools))))
     rules.append(_rule('allow file-read*', ['(literal %s)' % quote(path) for path in edit_macos.SYSTEM_LITERALS]))
@@ -133,7 +134,8 @@ def shell_policy(agy, *, worktree, profile, git_dirs, homes, toolchain=(), read_
     if git_dirs or read_only:
         rules.append(_rule('allow file-read*', _subpaths(tuple(git_dirs) + tuple(read_only))))
     rules.append(_rule('allow file-read* file-write*', _subpaths((worktree, profile))))
-    rules.append(_rule('allow file-map-executable', _subpaths((worktree, *read_only))))
+    if worktree_exec:
+        rules.append(_rule('allow file-map-executable', _subpaths((worktree,))))
     rules.append('(allow file-read* file-write* file-ioctl (literal "/dev/null") (literal "/dev/tty") '
                  '(literal "/dev/ptmx") (literal "/dev/stdin") (literal "/dev/stdout") (literal "/dev/stderr") '
                  '(regex #"^/dev/ttys[0-9]+$") (subpath "/dev/fd"))')

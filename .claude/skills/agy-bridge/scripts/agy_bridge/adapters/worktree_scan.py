@@ -18,6 +18,10 @@ from ..core import config, stage
 
 MAX_ENTRIES = 2_000_000
 REPORT_LIMIT = 20
+# Changed files that something could load or run are always listed, past REPORT_LIMIT; more than this many refuse.
+SCRIPT_SUFFIXES = ('.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.py', '.pth', '.sh', '.bash', '.zsh', '.rb',
+                   '.pl', '.php', '.lua', '.so', '.dylib', '.node', '.jar', '.class', '.wasm')
+SCRIPT_LIMIT = 200
 
 
 class Error(config.UsageError):
@@ -86,7 +90,8 @@ def changes(before, after, covered, deny=()):
     not cover (`covered`: the exported paths and the files tracked at the base commit).
 
     Folders count only when they are new (their content is compared entry by entry). Removed entries and
-    other changes are reported; Git metadata, denied names, links, executables and set-ID files are refused.
+    other changes are reported (the first REPORT_LIMIT, plus every script or library file); Git metadata, denied
+    names, links, executables and set-ID files are refused, and so are more than SCRIPT_LIMIT script files.
     """
     refusals, reported, total = [], [], 0
     for rel in sorted(set(before) | set(after)):
@@ -100,6 +105,10 @@ def changes(before, after, covered, deny=()):
             refusals.append('%s (%s)' % (stage.printable(rel), reason))
             continue
         total += 1
-        if len(reported) < REPORT_LIMIT:
+        script = new is not None and rel.lower().endswith(SCRIPT_SUFFIXES)
+        if len(reported) < REPORT_LIMIT or script:
             reported.append(('removed ' if new is None else '') + stage.printable(rel))
+        if script and sum(1 for item in reported if item.lower().endswith(SCRIPT_SUFFIXES)) > SCRIPT_LIMIT:
+            refusals.append('more than %d script or library files changed in ignored paths' % SCRIPT_LIMIT)
+            break
     return refusals, reported, total
