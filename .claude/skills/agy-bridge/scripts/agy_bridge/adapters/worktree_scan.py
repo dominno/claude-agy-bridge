@@ -18,10 +18,13 @@ from ..core import config, stage
 
 MAX_ENTRIES = 2_000_000
 REPORT_LIMIT = 20
-# Changed files that something could load or run are always listed, past REPORT_LIMIT; more than this many refuse.
-SCRIPT_SUFFIXES = ('.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.py', '.pth', '.sh', '.bash', '.zsh', '.rb',
-                   '.pl', '.php', '.lua', '.so', '.dylib', '.node', '.jar', '.class', '.wasm')
-SCRIPT_LIMIT = 200
+# Plainly inert data. Every other changed file in an ignored path (scripts, libraries, .json manifests, .toml,
+# Makefiles, extensionless files a shell could source) could be loaded or run, so it is always listed; more than
+# LISTED_LIMIT of them refuse the job. Python bytecode is refused outright: the shell runs with
+# PYTHONDONTWRITEBYTECODE=1, so a new .pyc was written on purpose, and Python would load it next to its source.
+INERT_SUFFIXES = ('.txt', '.log', '.md', '.csv', '.tsv', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.bmp',
+                  '.pdf', '.mp3', '.mp4', '.wav', '.mov', '.map', '.out', '.err')
+LISTED_LIMIT = 500
 
 
 class Error(config.UsageError):
@@ -74,6 +77,8 @@ def _hazard(rel, entry, before, deny):
     if any(_denied(parts, _fold(pattern).strip('/')) for pattern in deny):
         return 'a denied agent customization path'
     kind, mode = entry[0], entry[1]
+    if kind == stat.S_IFREG and parts[-1].endswith(('.pyc', '.pyo')):
+        return 'Python bytecode'
     if kind == stat.S_IFLNK:
         return 'a symbolic link'
     if kind == stat.S_IFREG and mode & 0o111:
@@ -89,11 +94,12 @@ def changes(before, after, covered, deny=()):
     """(refusals, reported, total) for entries that differ between two snapshots and that the Git diff does
     not cover (`covered`: the exported paths and the files tracked at the base commit).
 
-    Folders count only when they are new (their content is compared entry by entry). Removed entries and
-    other changes are reported (the first REPORT_LIMIT, plus every script or library file); Git metadata, denied
-    names, links, executables and set-ID files are refused, and so are more than SCRIPT_LIMIT script files.
+    Folders count only when they are new (their content is compared entry by entry). Git metadata, denied
+    names, Python bytecode, links, executables and set-ID files are refused. Every other changed file that is not
+    plainly inert data is listed, and more than LISTED_LIMIT of them refuse; inert files, new folders and removed
+    entries are listed up to REPORT_LIMIT.
     """
-    refusals, reported, total = [], [], 0
+    refusals, reported, total, listed = [], [], 0, 0
     for rel in sorted(set(before) | set(after)):
         old, new = before.get(rel), after.get(rel)
         if old == new or rel in covered:
@@ -105,10 +111,22 @@ def changes(before, after, covered, deny=()):
             refusals.append('%s (%s)' % (stage.printable(rel), reason))
             continue
         total += 1
-        script = new is not None and rel.lower().endswith(SCRIPT_SUFFIXES)
-        if len(reported) < REPORT_LIMIT or script:
+        loadable = new is not None and new[0] != stat.S_IFDIR and not rel.lower().endswith(INERT_SUFFIXES)
+        if loadable:
+            listed += 1
+        if loadable or total - listed <= REPORT_LIMIT:
             reported.append(('removed ' if new is None else '') + stage.printable(rel))
-        if script and sum(1 for item in reported if item.lower().endswith(SCRIPT_SUFFIXES)) > SCRIPT_LIMIT:
-            refusals.append('more than %d script or library files changed in ignored paths' % SCRIPT_LIMIT)
+        if listed > LISTED_LIMIT:
+            refusals.append('more than %d files that could be loaded or run changed in ignored paths' % LISTED_LIMIT)
             break
     return refusals, reported, total
+
+
+def nested_git(before, after):
+    """Refusals for new or changed entries inside a nested `.git` (a repository moved in): checked before any
+    host Git command touches the worktree, because Git would read that repository's own configuration."""
+    found = []
+    for rel in sorted(set(after) - {'.git'}):
+        if after[rel] != before.get(rel) and '.git' in [_fold(part) for part in rel.split('/')]:
+            found.append('%s (Git metadata)' % stage.printable(rel))
+    return found

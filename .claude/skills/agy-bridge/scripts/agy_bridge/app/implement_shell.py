@@ -4,7 +4,8 @@
 and starts the usual detached worker. AGY runs under the shell Seatbelt policy (adapters/edit_shell_macos.py) with
 its working directory in the worktree. The result is the worktree's diff against the base, recorded like a snapshot
 patch (patch-<sha256>.diff, `jobs patch`); the files stay in the worktree, and `jobs apply --sha256` only confirms
-that the worktree still holds exactly the reviewed diff. The lead commits. The snapshot mode stays the default.
+that the worktree still holds exactly the reviewed diff. The lead verifies and commits the reviewed diff on a fresh
+checkout, never in the agent's worktree. The snapshot mode stays the default.
 
 During the turn the worker records its own process tree (children of the worker and their children, by parent
 PID, user and start time). After the turn it stops only recorded processes, and fails the job when one stays.
@@ -166,6 +167,10 @@ def _inventory(job, state):
             raise WorktreeRefused('the job inventory does not match its record; start a new job')
         return {entry[0]: tuple(entry[1:]) for entry in json.loads(zlib.decompress(data))}
     snapshot = worktree_port.use().snapshot(state['worktree'])
+    nested = worktree_port.use().nested_repositories(snapshot)
+    if nested:
+        raise WorktreeRefused('the worktree holds a nested Git repository (%s); shell mode accepts only worktrees '
+                              'without nested repositories' % nested[0])
     data = zlib.compress(json.dumps(sorted([rel, *values] for rel, values in snapshot.items())).encode('ascii'))
     digest = hashlib.sha256(data).hexdigest()
     job_store.use().write(job, 'inventory-%s.json.z' % digest, data)
@@ -174,18 +179,32 @@ def _inventory(job, state):
     return snapshot
 
 
+def _refuse(state, refused):
+    if refused:
+        state['worktree_refused'] = refused[:5]
+        raise WorktreeRefused('the job left refused entries outside the reviewed diff (ignored paths included): '
+                              + '; '.join(refused[:5]))
+
+
 def _save(job, state, before=None, tracker=None):
+    """Stop the turn, then, in this order: nested repositories (no Git yet), the Git configuration, the export,
+    and the whole-worktree scan. The scan runs even when the export failed, so its refusal is never skipped."""
     _stop_turn(job, state, tracker)
-    worktree_port.use().check_config(state['worktree'])
-    changes = _export(state)
+    worktree = worktree_port.use()
     if before is not None:
-        found = worktree_port.use().scan(state['worktree'], state['base_commit'], before,
-                                         [path for _, path in changes.paths], state['extra_deny'])
+        _refuse(state, worktree.prescan(state['worktree'], before))
+    worktree.check_config(state['worktree'])
+    try:
+        changes, failure = _export(state), None
+    except config.UsageError as exc:
+        changes, failure = None, exc
+    if before is not None:
+        exported = [path for _, path in changes.paths] if changes is not None else None
+        found = worktree.scan(state['worktree'], state['base_commit'], before, exported, state['extra_deny'])
         state.update(ignored_changes=found['reported'], ignored_changes_total=found['reported_total'])
-        if found['refused']:
-            state['worktree_refused'] = found['refused'][:5]
-            raise WorktreeRefused('the job left refused entries outside the reviewed diff (ignored paths '
-                                  'included): ' + '; '.join(found['refused'][:5]))
+        _refuse(state, found['refused'])
+    if failure is not None:
+        raise failure
     _validate_scope(state, (path for _, path in changes.paths))
     implement_work._checkpoint(job, state, changes)
     return changes

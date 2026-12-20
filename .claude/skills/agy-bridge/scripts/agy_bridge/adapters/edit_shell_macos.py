@@ -161,7 +161,7 @@ def shell_environment(profile, temp, path):
     values = {'HOME': profile, 'PATH': path, 'LANG': 'C.UTF-8', 'TERM': 'dumb', 'USER': 'agy', 'LOGNAME': 'agy',
               'SHELL': '/bin/bash', 'TMPDIR': temp + '/', 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
               'GIT_TERMINAL_PROMPT': '0', 'GIT_OPTIONAL_LOCKS': '0', 'GIT_ASKPASS': '/usr/bin/false',
-              'SSH_ASKPASS': '/usr/bin/false'}
+              'SSH_ASKPASS': '/usr/bin/false', 'GIT_NO_LAZY_FETCH': '1', 'PYTHONDONTWRITEBYTECODE': '1'}
     return ['%s=%s' % item for item in values.items()]
 
 
