@@ -384,7 +384,8 @@ def test_r9_the_subprocess_check_catches_a_git_call():
 
 # Paths relative to scripts/. Only the process seam imports subprocess; only the launch sites import the seam,
 # always as `from <..>port import process` with no alias, so every launch call reads `process.spawn/run(...)`.
-GIT_MODULES = {"agy_bridge/app/grading.py", "agy_bridge/adapters/workspace.py", "agy_bridge/adapters/edit_apply.py"}
+GIT_MODULES = {"agy_bridge/app/grading.py", "agy_bridge/adapters/workspace.py", "agy_bridge/adapters/edit_apply.py",
+               "agy_bridge/adapters/worktree.py"}
 SUBPROCESS_MODULES = {"agy_bridge/port/process.py"}
 # The launch sites: only adapters start programs. runner.py became adapters/agy.py and (run_scratch) part of
 # adapters/sandbox.py; the old cli.py and implement.py worker launches moved to adapters/launcher.py.
